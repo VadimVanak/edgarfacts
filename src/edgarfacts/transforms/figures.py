@@ -17,8 +17,11 @@ and enriches submissions with inferred reporting windows:
     sub_enriched_df: sub_df + ['start_rep','end_rep','start_q','end_q',
                               'start_rep_py','end_rep_py','start_q_py','end_q_py']
 
-Pipeline (high level)
----------------------
+build_base_figures_v2 uses supplied corrections in place of steps 3 and 4
+and skips calculation arcs.
+
+build_base_figures pipeline
+---------------------------
 1) Canonicalize amendments and dedupe so amended values override originals
 2) Remove contradictory duplicates (same key, different value)
 3) Correct common scaling outliers (per CIK)
@@ -266,5 +269,137 @@ def build_base_figures(
             figures["is_computed"] = figures["is_computed"].astype(bool)
         if "is_instant" in figures.columns:
             figures["is_instant"] = figures["is_instant"].astype(bool)
+
+    return figures, sub_enriched
+
+
+def build_base_figures_v2(
+    logger,
+    facts_df: pd.DataFrame,
+    sub_df: pd.DataFrame,
+    outlier_df: pd.DataFrame,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Build figures and enriched submissions using supplied outlier corrections.
+
+    After amendment processing and conflict removal, match facts on
+    (adsh, tag, start, end). A matching true_value replaces the fact value,
+    or removes the fact if missing. Unmatched facts retain their values.
+
+    Returns the same two tables as build_base_figures. All is_computed flags
+    are False and no magnitude limit applies.
+    """
+    _ensure_facts_schema(facts_df)
+    _ensure_sub_schema(sub_df)
+    keys = ["adsh", "tag", "start", "end"]
+    missing = sorted(set(keys + ["true_value"]) - set(outlier_df.columns))
+    if missing:
+        raise ValueError(f"outlier_df missing required columns: {missing}")
+
+    tag_categories = None
+    if isinstance(facts_df["tag"].dtype, pd.CategoricalDtype):
+        tag_categories = facts_df["tag"].cat.categories
+
+    facts = _normalize_fact_dtypes(facts_df)
+
+    # 1) Copy missing facts to amendments before applying filing-specific corrections.
+    facts = canonicalize_and_merge_amendments(facts, sub_df)
+    gc.collect()
+    logger.info("Amendments processed")
+
+    # 2) Remove contradictory duplicates
+    facts = _remove_contradicting_values(facts)
+
+    # 3) Apply the supplied corrections before inferring reporting windows.
+    if not outlier_df.empty:
+        corrections = outlier_df[keys + ["true_value"]].astype(
+            {
+                "adsh": "int64",
+                "start": config.DATETIME_DTYPE,
+                "end": config.DATETIME_DTYPE,
+                "true_value": "float64",
+            }
+        )
+        corrections = corrections.drop_duplicates().set_index(keys, verify_integrity=True)["true_value"]
+
+        # A missing key (-1) must stay distinct from a matched NaN.
+        positions = corrections.index.get_indexer(pd.MultiIndex.from_arrays([facts[k] for k in keys]))
+        matched = positions >= 0
+        facts.loc[matched, "value"] = corrections.to_numpy()[positions[matched]]
+        if corrections.hasnans:
+            facts = facts.loc[~matched | facts["value"].notna()]
+        del corrections, positions, matched
+
+    facts = facts[keys + ["value"]]
+    facts_inst = facts[facts["start"] == facts["end"]]
+    facts_non = facts[facts["start"] != facts["end"]]
+    del facts
+    gc.collect()
+
+    # 4) Infer reporting windows
+    windows = infer_reporting_windows(facts_non[["adsh", "tag", "start", "end"]], sub_df)
+    gc.collect()
+
+    # 5) Compute non-instant period values and enrich sub
+    period_values, sub_enriched = compute_period_values(facts_non, sub_df, windows)
+    period_values = period_values.copy()
+    period_values["is_instant"] = False
+    del facts_non
+    gc.collect()
+    logger.info("Non-instant values computed")
+
+    # 6) Compute instant period values (start==end) using window end dates
+    inst_values = compute_instant_period_values(facts_inst, windows)
+    inst_values = inst_values.copy()
+    inst_values["is_instant"] = True
+    del facts_inst
+    gc.collect()
+    logger.info("Instant values computed")
+
+    # 7) Combine with deterministic priority: non-instant first, then instants
+    combined = (
+        pd.concat([period_values.assign(_prio=1), inst_values.assign(_prio=2)], ignore_index=True)
+        .sort_values(["adsh", "tag", "_prio"], kind="mergesort")
+        .drop_duplicates(subset=["adsh", "tag"], keep="first")
+        .drop(columns="_prio")
+    )
+
+    # 8) Rename to final wide schema + flags
+    figures = combined.rename(
+        columns={
+            "value1": "reported_figure",
+            "value2": "quarterly_figure",
+            "value3": "reported_figure_py",
+            "value4": "quarterly_figure_py",
+        }
+    ).copy()
+
+    figures["is_computed"] = False
+
+    figures["adsh"] = pd.to_numeric(figures["adsh"], errors="raise").astype("int64")
+    for col in ("reported_figure", "quarterly_figure", "reported_figure_py", "quarterly_figure_py"):
+        figures[col] = pd.to_numeric(figures[col], errors="coerce").astype("float64")
+    figures["is_instant"] = figures["is_instant"].astype(bool)
+
+    # Optional: restore tag categorical dtype if input was categorical and output lost it
+    if tag_categories is not None and not isinstance(figures["tag"].dtype, pd.CategoricalDtype):
+        figures["tag"] = pd.Categorical(figures["tag"], categories=tag_categories)
+
+    # Ensure window datetimes in sub_enriched are seconds
+    for c in [
+        "start_rep",
+        "end_rep",
+        "start_q",
+        "end_q",
+        "start_rep_py",
+        "end_rep_py",
+        "start_q_py",
+        "end_q_py",
+    ]:
+        if c in sub_enriched.columns:
+            sub_enriched[c] = pd.to_datetime(sub_enriched[c]).astype(config.DATETIME_DTYPE)
+
+    if "is_instant" in sub_enriched.columns:
+        sub_enriched["is_instant"] = sub_enriched["is_instant"].astype(bool)
 
     return figures, sub_enriched

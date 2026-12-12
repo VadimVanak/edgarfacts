@@ -22,8 +22,8 @@ from .extract.pipeline import extract_submissions_and_facts
 # Public validation / emergency-break checks
 from .validation.checks import check_submissions_and_facts, check_build_base_figures_selected_results, check_pivot_figures
 
-# Public trasnformation
-from .transforms.figures import build_base_figures
+# Public transformations
+from .transforms.figures import build_base_figures, build_base_figures_v2
 
 # Pivotization 
 from .transforms.pivotize import transform_and_pivot_figures
@@ -34,6 +34,7 @@ __all__ = [
     "check_submissions_and_facts",
     "check_build_base_figures_selected_results",
     "build_base_figures",
+    "build_base_figures_v2",
     "transform_and_pivot_figures",
     "check_pivot_figures",
 ]
