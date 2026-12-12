@@ -13,6 +13,7 @@ Specifically, these names are exported by `src/edgarfacts/__init__.py`:
 * `check_submissions_and_facts`
 * `check_build_base_figures_selected_results`
 * `build_base_figures`
+* `build_base_figures_v2`
 * `transform_and_pivot_figures`
 * `check_pivot_figures`
 
@@ -27,6 +28,7 @@ from edgarfacts import (
     check_submissions_and_facts,
     check_build_base_figures_selected_results,
     build_base_figures,
+    build_base_figures_v2,
     transform_and_pivot_figures,
     check_pivot_figures,
 )
@@ -226,6 +228,25 @@ Submissions plus inferred reporting windows:
 
 * **Duration facts** can later be arithmetically transformed into quarterly and annual values.
 * **Instant facts** are not arithmetically reconstructed in the same way; they are primarily copied or matched across filings.
+
+---
+
+## 5a) `build_base_figures_v2(...)`
+
+```python
+figures_df, sub_enriched_df = build_base_figures_v2(logger, facts_df, sub_df, outlier_df)
+```
+
+The first three arguments and both return tables follow the schemas above.
+After processing amendments and removing conflicting facts, v2 matches each fact
+to `outlier_df` on all four columns `adsh`, `tag`, `start`, and `end`.
+A numeric `true_value` replaces the fact's value, including when it is zero.
+A matching `NaN` removes the fact before reporting windows are inferred.
+Unmatched facts keep their values. Extra columns in `outlier_df` are ignored.
+Supply one distinct `true_value` per key, or an empty table with the five required columns.
+
+V2 skips automatic outlier detection, magnitude filtering, and calculation arcs.
+Every output row has `is_computed=False`.
 
 ---
 

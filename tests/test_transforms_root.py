@@ -2,6 +2,7 @@ import unittest
 
 import pandas as pd
 
+from edgarfacts import build_base_figures_v2
 from edgarfacts.transforms import __all__ as transforms_all
 from edgarfacts.transforms.amendments import (
     apply_canonical_adsh,
@@ -271,8 +272,33 @@ class FiguresAndConfigTests(unittest.TestCase):
         self.assertEqual(len(no_conflicts), 1)  # conflicting Revenue rows removed entirely
         self.assertEqual(len(no_huge), 3)  # huge whitelisted tag retained; normal rows remain
 
+        # V2 keeps large values even for ordinary tags and only applies supplied corrections.
+        facts["tag"] = pd.Categorical(["Revenue", "Costs", "Assets"])
+        facts.loc[2, "start"] = facts.loc[2, "end"]
+        sub = pd.DataFrame(
+            {
+                "adsh": [1],
+                "cik": [100],
+                "period": ["2023-12-31"],
+                "accepted": ["2024-01-31"],
+                "amendment_adsh": [0],
+                "is_amended": [False],
+            }
+        )
+        outliers = facts.copy()
+        outliers["true_value"] = [0.0, float("nan"), float("nan")]
+        outliers.loc[2, "start"] = pd.Timestamp("2023-01-01")  # no match for instant Assets
+
+        figures, _ = build_base_figures_v2(_Logger(), facts, sub, outliers)
+        self.assertEqual(
+            figures.set_index("tag")["reported_figure"].to_dict(),
+            {"Revenue": 0.0, "Assets": MAX_ABS_FIGURE_VALUE * 10},
+        )
+        self.assertFalse(figures["is_computed"].any())
+
     def test_public_api_and_config_sanity(self):
         self.assertIn("build_base_figures", transforms_all)
+        self.assertIn("build_base_figures_v2", transforms_all)
         self.assertGreaterEqual(ARC_MAX_PASSES, 1)
         self.assertGreater(PERIOD_MATCH_TOLERANCE_DAYS, 0)
 

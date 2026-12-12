@@ -13,10 +13,10 @@ Design principles:
 - Functions are written to be unit-testable with small synthetic datasets.
 
 Public API:
-- transform_figures: end-to-end transformation pipeline producing
-  cleaned, period-aligned, and taxonomy-completed figures.
+- build_base_figures: build period-aligned figures with automatic outlier correction.
+- build_base_figures_v2: build period-aligned figures with supplied corrections.
 """
 
-from .figures import build_base_figures
+from .figures import build_base_figures, build_base_figures_v2
 
-__all__ = ["build_base_figures"]
+__all__ = ["build_base_figures", "build_base_figures_v2"]
