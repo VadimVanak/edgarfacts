@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -12,6 +13,11 @@ from edgarfacts.extract.pipeline import (
     normalize_submission_dtypes,
 )
 from edgarfacts.extract.submissions_bulk import repair_version
+
+
+def source_accessions():
+    source = Path(__file__).resolve().parents[1] / "docu/source/extra_sub.csv"
+    return set(pd.read_csv(source, sep=";", usecols=["adsh"])["adsh"])
 
 
 class ExtractTickerListTests(unittest.TestCase):
@@ -46,7 +52,7 @@ class ExtractTickerListTests(unittest.TestCase):
         for kwargs, ciks, periods in [
             ({}, [1, 2, 3], self.periods),
             ({"ticker_list": None}, [1, 2, 3], self.periods),
-            ({"ticker_list": ["AAPL", "tsla"]}, [2, 3], self.periods[-2:]),
+            ({"ticker_list": ["AAPL", "tsla", " BOX "]}, [2, 3], self.periods[-2:]),
         ]:
             selected = self.submissions[self.submissions["cik"].isin(ciks)]
             facts = self.facts[self.facts["adsh"].isin(selected["adsh"])]
@@ -60,7 +66,7 @@ class ExtractTickerListTests(unittest.TestCase):
                 patch.object(
                     pipeline, "read_submissions_2", return_value=selected.drop(columns="version")
                 ) as bulk,
-                patch.object(pipeline, "read_missing_figures_2", return_value=facts),
+                patch.object(pipeline, "read_missing_figures_2", return_value=facts) as fallback,
             ):
                 df, sub = extract_submissions_and_facts(Mock(), **kwargs)
 
@@ -68,8 +74,53 @@ class ExtractTickerListTests(unittest.TestCase):
                 self.assertEqual(fsd.call_args.args[0], periods)
                 np.testing.assert_array_equal(fsd.call_args.args[2], ciks)
                 np.testing.assert_array_equal(bulk.call_args.args[0], ciks)
-                self.assertEqual(set(sub["cik"]), set(ciks))
-                self.assertEqual(set(df["adsh"]), set(sub["adsh"]))
+                extra = source_accessions() if kwargs.get("ticker_list") is None else {156459016024983}
+                self.assertEqual(set(sub["adsh"]), set(df["adsh"]) | extra)
+                self.assertTrue(sub["adsh"].is_unique)
+                self.assertEqual(set(sub.loc[sub["adsh"].isin(df["adsh"]), "cik"]), set(ciks))
+                pd.testing.assert_frame_equal(fallback.call_args.args[3], sub)
+
+    def test_supplemental_rows_keep_submission_schema_and_verified_filer(self):
+        with (
+            patch.object(pipeline, "read_tickers", return_value=self.tickers),
+            patch.object(pipeline, "read_missing_figures_2", return_value=self.facts.iloc[:0]),
+        ):
+            _, sub = extract_submissions_and_facts(Mock(), ticker_list=["BOX"])
+
+        self.assertEqual(sub.columns.tolist(), [
+            "adsh", "cik", "sic", "form", "period", "accepted", "version",
+            "amendment_adsh", "is_amended", "ticker",
+        ])
+        self.assertEqual(sub.dtypes.astype(str).tolist(), [
+            "int64", "int64", "int64", "object", "datetime64[s]", "datetime64[s]",
+            "int64", "int64", "bool", "category",
+        ])
+        self.assertEqual(sub["ticker"].tolist(), ["box"])
+        self.assertEqual(sub.iloc[0]["cik"], 1372612)
+        self.assertEqual(sub.iloc[0]["accepted"], pd.Timestamp("2016-09-07 16:11:58"))
+
+    def test_delta_adds_historical_filings_once_even_without_new_bulk_rows(self):
+        previous = self.submissions.iloc[:1].drop(columns="file").assign(
+            ticker="wfc", cik=72971, period=pd.Timestamp("2023-06-30"),
+            accepted=pd.Timestamp("2023-08-01"), version=2022,
+        )
+        tickers = pd.DataFrame({"cik": [72971], "ticker": ["wfc"]})
+        with (
+            patch.object(pipeline, "read_tickers", return_value=tickers),
+            patch.object(pipeline, "read_tags", return_value=np.array(["Revenue"])),
+            patch.object(pipeline, "read_submissions_2", return_value=self.submissions.iloc[:0]),
+        ):
+            facts, sub = extract_submissions_and_facts(
+                Mock(), ticker_list=["WFC"], prev_df=self.facts.iloc[:1], prev_sub=previous
+            )
+            self.assertEqual(set(sub["adsh"]), {101, 7297123000142})
+            self.assertEqual(sub.loc[sub["adsh"] == 101, "amendment_adsh"].item(), 7297123000142)
+            sub.loc[sub["adsh"] == 7297123000142, "sic"] = 1234
+            _, repeated = extract_submissions_and_facts(
+                Mock(), ticker_list=["wfc"], prev_df=facts, prev_sub=sub
+            )
+        pd.testing.assert_frame_equal(repeated, sub)
+        self.assertEqual(facts["adsh"].tolist(), [101])
 
     def test_single_string_is_not_treated_as_individual_symbols(self):
         with self.assertRaises(TypeError):
@@ -208,7 +259,8 @@ class ExtractPipelineDeltaTests(unittest.TestCase):
             )
 
         self.assertEqual(set(df["adsh"].tolist()), {1001, 2001})
-        self.assertEqual(set(sub["adsh"].tolist()), {1001, 2001})
+        self.assertEqual(set(sub["adsh"]), {1001, 2001} | source_accessions())
+        self.assertTrue(sub["adsh"].is_unique)
         self.assertNotIn(2002, sub["adsh"].tolist())
         self.assertEqual(str(sub["ticker"].dtype), "category")
 

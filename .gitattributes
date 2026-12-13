@@ -1,0 +1,2 @@
+# Keep the original spreadsheet export byte-for-byte, including CRLF record endings.
+docu/source/extra_sub.csv -text whitespace=cr-at-eol
