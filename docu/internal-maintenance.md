@@ -64,6 +64,9 @@ get_logger
   - quarterly FSD submissions extraction.
 - `src/edgarfacts/extract/submissions_bulk.py`
   - bulk `submissions.zip` handling, version updates, amendment flags.
+- [extra_sub.csv](../src/edgarfacts/extract/extra_sub.csv)
+  - fixed submission metadata included in the Python package. See the
+    [source and normalization notes](source/README.md) before updating it.
 - `src/edgarfacts/extract/missing_figures.py`
   - filing-level fallback when facts are missing.
 

@@ -10,7 +10,7 @@ This orchestrates:
 - periods (financial-statement-data-sets page)
 - tag list (FASB us-gaap taxonomy packages)
 - facts from companyfacts.zip
-- submissions from quarterly FSD zips + bulk submissions.zip
+- submissions from quarterly FSD zips, bulk submissions.zip and extra_sub.csv
 - version enrichment + amendment flags
 - version repair
 - fallback extraction of missing figures from individual filings
@@ -22,6 +22,7 @@ Important:
 
 from __future__ import annotations
 
+from importlib.resources import files
 from typing import Optional
 
 import numpy as np
@@ -41,6 +42,12 @@ from edgarfacts.extract.submissions_bulk import (
     repair_version,
 )
 from edgarfacts.extract.missing_figures import read_missing_figures, read_missing_figures_2
+
+
+_SUBMISSION_COLUMNS = [
+    "adsh", "cik", "sic", "form", "period", "accepted", "version",
+    "amendment_adsh", "is_amended", "ticker",
+]
 
 
 def determine_delta_first_period(prev_sub: pd.DataFrame) -> tuple[int, int]:
@@ -108,6 +115,13 @@ def normalize_facts_dtypes(df: pd.DataFrame, tag_list: np.ndarray) -> pd.DataFra
     return df
 
 
+def _select_tickers(rows: pd.DataFrame, ticker_list: Optional[list[str]]) -> pd.DataFrame:
+    if ticker_list is None:
+        return rows
+    requested = {ticker.strip().lower() for ticker in ticker_list}
+    return rows[rows["ticker"].str.lower().isin(requested)]
+
+
 def _read_selected_tickers(fetcher: URLFetcher, ticker_list: Optional[list[str]]) -> pd.DataFrame:
     if ticker_list is None:
         return read_tickers(fetcher)
@@ -116,9 +130,24 @@ def _read_selected_tickers(fetcher: URLFetcher, ticker_list: Optional[list[str]]
     if not ticker_list:
         return pd.DataFrame(columns=["ticker", "cik"])
 
-    requested = {ticker.strip().lower() for ticker in ticker_list}
-    tickers = read_tickers(fetcher)
-    return tickers[tickers["ticker"].str.lower().isin(requested)]
+    return _select_tickers(read_tickers(fetcher), ticker_list)
+
+
+def _finalize_submissions(sub: pd.DataFrame, ticker_list: Optional[list[str]]) -> pd.DataFrame:
+    """Fill missing accessions before computing amendments and repairing versions."""
+    with files("edgarfacts.extract").joinpath("extra_sub.csv").open("rb") as source:
+        extra = pd.read_csv(source, parse_dates=["period", "accepted"])
+    extra = _select_tickers(extra, ticker_list)
+    if sub.empty:
+        sub = extra.reset_index(drop=True)
+    else:
+        extra = extra[~extra["adsh"].isin(pd.to_numeric(sub["adsh"]))]
+        if not extra.empty:
+            sub = pd.concat([sub, extra], ignore_index=True)
+    sub = normalize_submission_dtypes(sub)
+    if not sub.empty:
+        sub = repair_version(set_amended_flag(sub))
+    return sub[_SUBMISSION_COLUMNS]
 
 
 def extract_submissions_and_facts_internal(
@@ -130,13 +159,8 @@ def extract_submissions_and_facts_internal(
     if ticker_list is not None and tickers.empty:
         # The bulk readers cannot concatenate an empty collection of filings.
         df = pd.DataFrame(columns=["adsh", "tag", "start", "end", "value"])
-        sub = pd.DataFrame(
-            columns=[
-                "adsh", "cik", "sic", "form", "period", "accepted", "version",
-                "amendment_adsh", "is_amended", "ticker",
-            ]
-        ).astype({"is_amended": bool})
-        return normalize_facts_dtypes(df, np.array([], dtype=str)), normalize_submission_dtypes(sub)
+        df = normalize_facts_dtypes(df, np.array([], dtype=str))
+        return df, _finalize_submissions(pd.DataFrame(), ticker_list)
 
     # 2) Periods
     period_arr = read_periods(fetcher)
@@ -192,30 +216,9 @@ def extract_submissions_and_facts_internal(
     sub = sub[~sub["adsh"].isin(sub2["adsh"])].drop(columns="file")
     logger.info("Version information loaded")
 
-    # 8) Combine, amendment flags, join tickers
-    sub = (
-        pd.concat((sub, sub2), ignore_index=True)
-        .pipe(set_amended_flag)
-        .merge(tickers, how="inner", on="cik")
-    )
-
-    # Enforce numeric dtypes (prevent object drift from concatenation)
-    sub["cik"] = pd.to_numeric(sub["cik"], errors="raise").astype("int64")
-    sub["sic"] = pd.to_numeric(sub["sic"], errors="raise").astype("int64")
-    sub["adsh"] = pd.to_numeric(sub["adsh"], errors="raise").astype("int64")
-    sub["version"] = pd.to_numeric(sub["version"], errors="raise").astype("int64")
-    sub["amendment_adsh"] = pd.to_numeric(sub["amendment_adsh"], errors="raise").astype("int64")
-
-    # Ensure datetime64[s] (defensive; should already be)
-    if sub["period"].dtype != np.dtype("datetime64[s]"):
-        sub["period"] = sub["period"].astype("datetime64[s]")
-    if sub["accepted"].dtype != np.dtype("datetime64[s]"):
-        sub["accepted"] = sub["accepted"].astype("datetime64[s]")
-
-    # Keep only submissions that actually have facts.
-    sub = normalize_submission_dtypes(sub)
-    
-    return df, sub
+    # 8) Join SEC tickers before adding historical filings with their own symbols.
+    sub = pd.concat((sub, sub2), ignore_index=True).merge(tickers, how="inner", on="cik")
+    return df, _finalize_submissions(sub, ticker_list)
 
 
 def extract_submissions_and_facts_delta(
@@ -238,7 +241,9 @@ def extract_submissions_and_facts_delta(
     tickers = _read_selected_tickers(fetcher, ticker_list)
     logger.info(f"{len(tickers)} tickers loaded")
     if ticker_list is not None and tickers.empty:
-        return prev_df, prev_sub
+        if not ticker_list:
+            return prev_df, prev_sub
+        return prev_df, _finalize_submissions(prev_sub, ticker_list)
 
     # 2) Tags
     tag_list = read_tags(fetcher)
@@ -310,9 +315,8 @@ def extract_submissions_and_facts_delta(
     logger.info(f"{len(delta_sub_raw)} new submissions found")
 
     if len(delta_sub_raw) == 0:
-        logger.info("No new submissions found. Returning previous data.")
-        sub = repair_version(set_amended_flag(prev_sub))
-        sub = normalize_submission_dtypes(sub)
+        logger.info("No new bulk submissions found.")
+        sub = _finalize_submissions(prev_sub, ticker_list)
         logger.info(f"Final submissions count: {len(sub)}")
         logger.info(f"Final facts count: {len(prev_df)}")
         return prev_df.reset_index(drop=True), sub.reset_index(drop=True)
@@ -372,18 +376,9 @@ def extract_submissions_and_facts_delta(
     sub = pd.concat([prev_sub, delta_sub], ignore_index=True)
     sub = sub.drop_duplicates(subset=["adsh"], keep="last")
 
-    # Recompute global amendment/version state because a new amendment can affect old rows.
-    sub = set_amended_flag(sub)
-    sub = repair_version(sub)
-    sub = normalize_submission_dtypes(sub)
-
+    sub = _finalize_submissions(sub, ticker_list)
     logger.info(f"Final facts count: {len(df)}")
-    logger.info(f"Final submissions count before final fact filter: {len(sub)}")
-
-    # Keep only submissions that actually have facts.
-    sub = normalize_submission_dtypes(sub)
-
-    logger.info(f"Final submissions count after final fact filter: {len(sub)}")
+    logger.info(f"Final submissions count: {len(sub)}")
 
     return df.reset_index(drop=True), sub.reset_index(drop=True)
 
@@ -424,8 +419,7 @@ def extract_submissions_and_facts(
         if ticker_list is not None and sub.empty:
             return df, sub
 
-        # Repair versions and pull missing figures (fallback)
-        sub = repair_version(sub)
+        # Pull missing figures for all submissions, including the supplemental rows.
         df = read_missing_figures_2(fetcher, logger, df, sub).reset_index(drop=True)
         logger.info(f"Final submissions count: {len(sub)}")
         logger.info(f"Final facts count: {len(df)}")

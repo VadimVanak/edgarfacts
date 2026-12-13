@@ -101,7 +101,13 @@ Tuple `(df, sub)`:
 ### Notes
 
 * Internally creates a `URLFetcher`.
-* Performs version repair and fallback extraction of missing figures before returning.
+* Both modes supplement missing submission metadata from the packaged
+  `extra_sub.csv`. The ticker filter applies to these additions even when a
+  symbol is absent from the current SEC ticker list. Existing accession
+  numbers take precedence.
+* A full run attempts to retrieve missing figures for the combined submissions.
+  An incremental run adds historical metadata even if there are no new bulk
+  filings. It leaves historical facts unchanged.
 
 ---
 
