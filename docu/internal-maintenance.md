@@ -191,18 +191,16 @@ Only relax checks when source behavior legitimately changed and you can justify 
 ## 6.1 Standard local smoke run
 
 ```python
-from edgarfacts import (
-    get_logger,
-    extract_submissions_and_facts,
-    check_submissions_and_facts,
-)
+from edgarfacts import get_logger, extract_submissions_and_facts
 
 logger = get_logger()
-df, sub = extract_submissions_and_facts(logger, debug_mode=True)
-check_submissions_and_facts(logger, df, sub)
+df, sub = extract_submissions_and_facts(logger, ticker_list=["msft", "nvda"])
+assert not df.empty
+assert set(sub["ticker"]) == {"msft", "nvda"}
 ```
 
-Use `debug_mode=True` for quick iteration and CI smoke.
+Use a short `ticker_list` for quick iteration. Run `check_submissions_and_facts`
+on a full extraction because it checks production row counts.
 
 ## 6.2 Extended transform smoke run
 
@@ -211,17 +209,15 @@ from edgarfacts import (
     get_logger,
     extract_submissions_and_facts,
     build_base_figures,
-    check_build_base_figures_selected_results,
     transform_and_pivot_figures,
-    check_pivot_figures,
 )
 
 logger = get_logger()
-facts, sub = extract_submissions_and_facts(logger, debug_mode=True)
+facts, sub = extract_submissions_and_facts(logger, ticker_list=["msft", "nvda"])
 figures, sub_enriched = build_base_figures(logger, facts, sub)
-check_build_base_figures_selected_results(figures, sub_enriched)
+assert not figures.empty
 pivot = transform_and_pivot_figures(figures, sub_enriched)
-check_pivot_figures(pivot)
+assert not pivot.empty
 ```
 
 ---

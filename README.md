@@ -56,18 +56,16 @@ If any integrity condition fails, an `AssertionError` is raised immediately.
 
 ## Debug / Testing Mode
 
-For unit tests and development, extraction can be run in a **short, fast mode**
-(limited to a small historical period, e.g. 2009Q1):
+Pass a list of tickers to limit extraction to those companies and read only
+the two latest quarterly Financial Statement Data Sets. This example runs
+the original two-company debug sample.
 
 ```python
-df, sub = extract_submissions_and_facts(logger, debug_mode=True)
+df, sub = extract_submissions_and_facts(logger, ticker_list=["msft", "nvda"])
 ```
 
-This mode is intended for:
-
-* unit tests (using `unittest`)
-* CI smoke tests
-* rapid iteration
+Ticker matching is case-insensitive. Omit `ticker_list` or pass `None` for a
+normal run. An empty list selects no companies.
 
 ---
 
