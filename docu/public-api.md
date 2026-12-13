@@ -74,7 +74,7 @@ logger.info("Pipeline started")
 **Source module:** `edgarfacts.extract.pipeline`
 
 ```python
-def extract_submissions_and_facts(logger, debug_mode: bool = False)
+def extract_submissions_and_facts(logger, ticker_list=None, prev_df=None, prev_sub=None)
 ```
 
 Main extraction entry point. Downloads/parses SEC EDGAR sources and returns the two core datasets.
@@ -82,7 +82,12 @@ Main extraction entry point. Downloads/parses SEC EDGAR sources and returns the 
 ### Parameters
 
 * `logger`: logger instance, typically from `get_logger()`.
-* `debug_mode`: when `True`, runs a reduced extraction intended for development or testing.
+* `ticker_list` accepts a list of ticker symbols, such as `["AAPL", "msft"]`.
+  The default `None` runs normal extraction. A list selects matching companies
+  case-insensitively and limits quarterly data sets to the latest two. If the
+  list is empty or no tickers match, a fresh run returns two empty dataframes.
+* Supply both `prev_df` (facts) and `prev_sub` (submissions) for an incremental
+  run. The ticker list limits new filings and preserves existing rows.
 
 ### Returns
 

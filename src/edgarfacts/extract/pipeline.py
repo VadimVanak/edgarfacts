@@ -3,7 +3,7 @@
 Main extraction pipeline for edgarfacts.
 
 Public entry point:
-- extract_submissions_and_facts(logger, debug_mode=False, prev_df=None, prev_sub=None)
+- extract_submissions_and_facts(logger, ticker_list=None, prev_df=None, prev_sub=None)
 
 This orchestrates:
 - ticker mapping (ticker.txt)
@@ -108,20 +108,42 @@ def normalize_facts_dtypes(df: pd.DataFrame, tag_list: np.ndarray) -> pd.DataFra
     return df
 
 
-def extract_submissions_and_facts_internal(fetcher: URLFetcher, logger, debug_mode: bool = False):
-    # 1) Tickers
+def _read_selected_tickers(fetcher: URLFetcher, ticker_list: Optional[list[str]]) -> pd.DataFrame:
+    if ticker_list is None:
+        return read_tickers(fetcher)
+    if not isinstance(ticker_list, list):
+        raise TypeError("ticker_list must be a list of ticker symbols or None")
+    if not ticker_list:
+        return pd.DataFrame(columns=["ticker", "cik"])
+
+    requested = {ticker.strip().lower() for ticker in ticker_list}
     tickers = read_tickers(fetcher)
+    return tickers[tickers["ticker"].str.lower().isin(requested)]
+
+
+def extract_submissions_and_facts_internal(
+    fetcher: URLFetcher, logger, ticker_list: Optional[list[str]] = None
+):
+    # 1) Tickers
+    tickers = _read_selected_tickers(fetcher, ticker_list)
     logger.info(f"{len(tickers)} tickers loaded")
+    if ticker_list is not None and tickers.empty:
+        # The bulk readers cannot concatenate an empty collection of filings.
+        df = pd.DataFrame(columns=["adsh", "tag", "start", "end", "value"])
+        sub = pd.DataFrame(
+            columns=[
+                "adsh", "cik", "sic", "form", "period", "accepted", "version",
+                "amendment_adsh", "is_amended", "ticker",
+            ]
+        ).astype({"is_amended": bool})
+        return normalize_facts_dtypes(df, np.array([], dtype=str)), normalize_submission_dtypes(sub)
 
     # 2) Periods
     period_arr = read_periods(fetcher)
     logger.info(f"Last available period is {period_arr[-1]}")
 
-    # DEBUG MODE (kept as in original script)
-    if debug_mode:
-        tickers = tickers.query("ticker=='msft' or ticker=='nvda'")
+    if ticker_list is not None:
         period_arr = period_arr[-2:]
-    # END DEBUG MODE
 
     # 3) Tags
     tag_list = read_tags(fetcher)
@@ -201,7 +223,7 @@ def extract_submissions_and_facts_delta(
     logger,
     prev_df: pd.DataFrame,
     prev_sub: pd.DataFrame,
-    debug_mode: bool = False,
+    ticker_list: Optional[list[str]] = None,
 ):
     """Run an incremental extraction using previous facts and submissions."""
     logger.info("Running extraction pipeline in delta mode")
@@ -213,11 +235,10 @@ def extract_submissions_and_facts_delta(
     prev_sub = prev_sub.copy()
 
     # 1) Tickers
-    tickers = read_tickers(fetcher)
+    tickers = _read_selected_tickers(fetcher, ticker_list)
     logger.info(f"{len(tickers)} tickers loaded")
-
-    if debug_mode:
-        tickers = tickers.query("ticker=='msft' or ticker=='nvda'").copy()
+    if ticker_list is not None and tickers.empty:
+        return prev_df, prev_sub
 
     # 2) Tags
     tag_list = read_tags(fetcher)
@@ -369,7 +390,7 @@ def extract_submissions_and_facts_delta(
 
 def extract_submissions_and_facts(
     logger,
-    debug_mode: bool = False,
+    ticker_list: Optional[list[str]] = None,
     prev_df: Optional[pd.DataFrame] = None,
     prev_sub: Optional[pd.DataFrame] = None,
 ):
@@ -380,8 +401,10 @@ def extract_submissions_and_facts(
     ----------
     logger:
         Logger instance (use edgarfacts.get_logger()).
-    debug_mode:
-        If True, run a reduced extraction for development/testing.
+    ticker_list:
+        None runs the normal extraction. A list selects tickers case-insensitively
+        and limits quarterly data sets to the latest two. In delta mode the
+        selection applies to new filings and previous data is retained.
     prev_df:
         Previous facts dataframe. If provided with ``prev_sub``, delta mode is used.
     prev_sub:
@@ -397,7 +420,9 @@ def extract_submissions_and_facts(
 
     if prev_df is None or prev_sub is None:
         logger.info("Running extraction pipeline in full mode")
-        df, sub = extract_submissions_and_facts_internal(fetcher, logger, debug_mode=debug_mode)
+        df, sub = extract_submissions_and_facts_internal(fetcher, logger, ticker_list=ticker_list)
+        if ticker_list is not None and sub.empty:
+            return df, sub
 
         # Repair versions and pull missing figures (fallback)
         sub = repair_version(sub)
@@ -412,5 +437,5 @@ def extract_submissions_and_facts(
         logger=logger,
         prev_df=prev_df,
         prev_sub=prev_sub,
-        debug_mode=debug_mode,
+        ticker_list=ticker_list,
     )
