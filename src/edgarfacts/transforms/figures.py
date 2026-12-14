@@ -19,6 +19,7 @@ and enriches submissions with inferred reporting windows:
 
 build_base_figures_v2 applies supplied corrections and returns one row per
 ticker, tag and reporting interval, including quarters inferred from YTD facts.
+Shares outstanding use the latest instant per filing.
 
 build_base_figures pipeline
 ---------------------------
@@ -284,6 +285,7 @@ def build_base_figures_v2(
     outlier_df: pd.DataFrame,
     relevant_tags: Optional[Union[list[str], np.ndarray, pd.Series]] = None,
     arcs_df: Optional[Union[pd.DataFrame, str]] = None,
+    shares_outstanding_tag: str = "EntityCommonStockSharesOutstanding",
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
     Build figures and enriched submissions using supplied outlier corrections.
@@ -297,6 +299,9 @@ def build_base_figures_v2(
     skips formula arcs. Return adsh, tag, start, end, value and is_computed
     (True for YTD differences and formula results), plus the contributing
     submissions with a start based on consecutive report dates for each ticker.
+
+    For shares_outstanding_tag, keep the latest reported instant per adsh
+    after input filtering, regardless of quarter windows or formula selection.
     """
     _ensure_facts_schema(facts_df)
     _ensure_sub_schema(sub_df)
@@ -357,6 +362,16 @@ def build_base_figures_v2(
     facts = facts.merge(filings.drop_duplicates(), on="adsh", how="inner")
     logger.info("Quarter windows computed")    
 
+    # Cover-page share counts can be dated after the reporting period.
+    # Keep them per filing, even when two filings share the same instant.
+    shares = facts.loc[facts["tag"] == shares_outstanding_tag, keys + ["value"]]
+    shares = (
+        shares.loc[shares["start"] == shares["end"]]
+        .sort_values("end", ascending=False)
+        .drop_duplicates("adsh")
+        .assign(is_computed=False)
+    )
+
     # Each valid end has exactly one quarter start for this ticker.
     candidates = facts.merge(
         windows.rename(columns={"start": "quarter_start"}), on=["ticker", "end"]
@@ -383,7 +398,13 @@ def build_base_figures_v2(
         rows = apply_formula_arcs(rows, sub_df, arcs_df, logger=logger)
         rows = rows.merge(filings.drop_duplicates(), on="adsh")
     selected = _best_filings(rows, prefer_reported=arcs_df is not None)
-    figures = selected[columns].reset_index(drop=True)
+    # Leave formula inputs unchanged, then replace window-based share counts.
+    other_tags = ~selected["tag"].isin([shares_outstanding_tag])
+    figures = selected.loc[other_tags, columns].reset_index(drop=True)
+    if not shares.empty:
+        # Formula results may have added tag categories.
+        shares["tag"] = shares["tag"].astype(figures["tag"].dtype)
+        figures = pd.concat([figures, shares], ignore_index=True)
     logger.info("Figures computed")    
     
     keep = filings["adsh"].isin(figures["adsh"])
