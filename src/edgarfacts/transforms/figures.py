@@ -1,7 +1,7 @@
 """
-Build the base "wide" figures table from raw SEC company facts.
+Build base figures from raw SEC company facts.
 
-This module converts raw facts:
+build_base_figures converts raw facts:
 
     facts_df: ['adsh','tag','start','end','value']
 
@@ -17,8 +17,8 @@ and enriches submissions with inferred reporting windows:
     sub_enriched_df: sub_df + ['start_rep','end_rep','start_q','end_q',
                               'start_rep_py','end_rep_py','start_q_py','end_q_py']
 
-build_base_figures_v2 uses supplied corrections in place of steps 3 and 4
-and skips calculation arcs.
+build_base_figures_v2 applies supplied corrections and returns one row per
+ticker, tag and reporting interval, including quarters inferred from YTD facts.
 
 build_base_figures pipeline
 ---------------------------
@@ -35,7 +35,7 @@ build_base_figures pipeline
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -273,11 +273,15 @@ def build_base_figures(
     return figures, sub_enriched
 
 
+_FIGURE_KEY = ["ticker", "tag", "start", "end"]
+
+
 def build_base_figures_v2(
     logger,
     facts_df: pd.DataFrame,
     sub_df: pd.DataFrame,
     outlier_df: pd.DataFrame,
+    relevant_tags: Optional[Union[list[str], np.ndarray, pd.Series]] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
     Build figures and enriched submissions using supplied outlier corrections.
@@ -286,19 +290,19 @@ def build_base_figures_v2(
     (adsh, tag, start, end). A matching true_value replaces the fact value,
     or removes the fact if missing. Unmatched facts retain their values.
 
-    Returns the same two tables as build_base_figures. All is_computed flags
-    are False and no magnitude limit applies.
+    Optionally restrict corrected facts to relevant_tags. Return figures with
+    columns adsh, tag, start, end, value and is_computed (True for differences
+    of year-to-date values), plus the contributing submissions with a start
+    column based on consecutive report dates for each ticker.
     """
     _ensure_facts_schema(facts_df)
     _ensure_sub_schema(sub_df)
+    if "ticker" not in sub_df:
+        raise ValueError("sub_df missing required columns: ['ticker']")
     keys = ["adsh", "tag", "start", "end"]
     missing = sorted(set(keys + ["true_value"]) - set(outlier_df.columns))
     if missing:
         raise ValueError(f"outlier_df missing required columns: {missing}")
-
-    tag_categories = None
-    if isinstance(facts_df["tag"].dtype, pd.CategoricalDtype):
-        tag_categories = facts_df["tag"].cat.categories
 
     facts = _normalize_fact_dtypes(facts_df)
 
@@ -330,76 +334,96 @@ def build_base_figures_v2(
             facts = facts.loc[~matched | facts["value"].notna()]
         del corrections, positions, matched
 
-    facts = facts[keys + ["value"]]
-    facts_inst = facts[facts["start"] == facts["end"]]
-    facts_non = facts[facts["start"] != facts["end"]]
-    del facts
-    gc.collect()
+    if relevant_tags is not None:
+        facts = facts.loc[facts["tag"].isin(relevant_tags)]
+    facts = facts[keys + ["value"]].dropna(subset=["value"])
 
-    # 4) Infer reporting windows
-    windows = infer_reporting_windows(facts_non[["adsh", "tag", "start", "end"]], sub_df)
-    gc.collect()
+    # All filings contribute dates, even those with no surviving facts.
+    filings = sub_df[["adsh", "ticker", "period", "accepted"]].copy()
+    filings["adsh"] = filings["adsh"].astype("int64")
+    filings["period"] = filings["period"].astype(config.DATETIME_DTYPE)
+    filings["accepted"] = pd.to_datetime(filings["accepted"])
+    windows = _quarter_windows(filings)
+    facts = facts.merge(filings.drop_duplicates(), on="adsh", how="inner")
 
-    # 5) Compute non-instant period values and enrich sub
-    period_values, sub_enriched = compute_period_values(facts_non, sub_df, windows)
-    period_values = period_values.copy()
-    period_values["is_instant"] = False
-    del facts_non
-    gc.collect()
-    logger.info("Non-instant values computed")
+    # Each valid end has exactly one quarter start for this ticker.
+    candidates = facts.merge(
+        windows.rename(columns={"start": "quarter_start"}), on=["ticker", "end"]
+    )
+    instant = candidates["start"] == candidates["end"]
+    quarterly = candidates["start"] == candidates["quarter_start"]
+    reported = candidates.loc[instant | quarterly, facts.columns].copy()
+    reported["is_computed"] = False
 
-    # 6) Compute instant period values (start==end) using window end dates
-    inst_values = compute_instant_period_values(facts_inst, windows)
-    inst_values = inst_values.copy()
-    inst_values["is_instant"] = True
-    del facts_inst
-    gc.collect()
-    logger.info("Instant values computed")
+    days = (candidates["end"] - candidates["start"]).dt.days
+    current = candidates.loc[days.between(96, 375)].merge(
+        windows[["ticker", "start"]], on=["ticker", "start"]
+    )
+    del candidates, instant, quarterly, days
 
-    # 7) Combine with deterministic priority: non-instant first, then instants
-    combined = (
-        pd.concat([period_values.assign(_prio=1), inst_values.assign(_prio=2)], ignore_index=True)
-        .sort_values(["adsh", "tag", "_prio"], kind="mergesort")
-        .drop_duplicates(subset=["adsh", "tag"], keep="first")
-        .drop(columns="_prio")
+    computed = _infer_quarters(facts, current, reported)
+    del facts, current
+    selected = _best_filings(pd.concat([reported, computed], ignore_index=True))
+    figures = selected[keys + ["value", "is_computed"]].reset_index(drop=True)
+
+    keep = filings["adsh"].isin(figures["adsh"])
+    sub_enriched = sub_df.loc[keep].copy()
+    starts = windows.set_index(["ticker", "end"])["start"]
+    periods = pd.MultiIndex.from_frame(filings.loc[keep, ["ticker", "period"]])
+    sub_enriched["start"] = starts.reindex(periods).array
+    return figures, sub_enriched
+
+
+def _quarter_windows(filings: pd.DataFrame) -> pd.DataFrame:
+    periods = filings[["ticker", "period"]].drop_duplicates().sort_values(["ticker", "period"])
+    periods["start"] = periods.groupby("ticker", observed=True)["period"].shift()
+    days = (periods["period"] - periods["start"]).dt.days
+    return periods.loc[days.between(84, 95)].rename(columns={"period": "end"})
+
+
+def _best_filings(rows: pd.DataFrame) -> pd.DataFrame:
+    """Prefer the latest period at or before end, then the latest acceptance."""
+    # Later periods all rank equally below exact and earlier matches.
+    eligible = rows["period"].where(rows["period"] <= rows["end"])
+    return (
+        rows.assign(_eligible=eligible)
+        .sort_values(["_eligible", "accepted", "adsh"], ascending=False, na_position="last")
+        .drop_duplicates(_FIGURE_KEY)
+        .drop(columns="_eligible")
     )
 
-    # 8) Rename to final wide schema + flags
-    figures = combined.rename(
-        columns={
-            "value1": "reported_figure",
-            "value2": "quarterly_figure",
-            "value3": "reported_figure_py",
-            "value4": "quarterly_figure_py",
-        }
-    ).copy()
 
-    figures["is_computed"] = False
+def _infer_quarters(
+    facts: pd.DataFrame,
+    current: pd.DataFrame,
+    reported: pd.DataFrame,
+) -> pd.DataFrame:
+    """Subtract the previous YTD total only for missing ticker/tag quarters."""
+    if current.empty:
+        return reported.iloc[:0]
 
-    figures["adsh"] = pd.to_numeric(figures["adsh"], errors="raise").astype("int64")
-    for col in ("reported_figure", "quarterly_figure", "reported_figure_py", "quarterly_figure_py"):
-        figures[col] = pd.to_numeric(figures[col], errors="coerce").astype("float64")
-    figures["is_instant"] = figures["is_instant"].astype(bool)
+    # A directly reported quarter in any filing takes precedence. Instants
+    # sharing its end date do not count as a reported duration.
+    quarter_key = ["ticker", "tag", "end"]
+    direct = reported.loc[reported["start"] != reported["end"], quarter_key]
+    current = current.loc[
+        ~pd.MultiIndex.from_frame(current[quarter_key]).isin(pd.MultiIndex.from_frame(direct))
+    ].copy()
+    current["previous_end"] = current["quarter_start"] - pd.Timedelta(days=1)
+    current = current.loc[current["start"] < current["previous_end"]]
+    if current.empty:
+        return reported.iloc[:0]
 
-    # Optional: restore tag categorical dtype if input was categorical and output lost it
-    if tag_categories is not None and not isinstance(figures["tag"].dtype, pd.CategoricalDtype):
-        figures["tag"] = pd.Categorical(figures["tag"], categories=tag_categories)
-
-    # Ensure window datetimes in sub_enriched are seconds
-    for c in [
-        "start_rep",
-        "end_rep",
-        "start_q",
-        "end_q",
-        "start_rep_py",
-        "end_rep_py",
-        "start_q_py",
-        "end_q_py",
-    ]:
-        if c in sub_enriched.columns:
-            sub_enriched[c] = pd.to_datetime(sub_enriched[c]).astype(config.DATETIME_DTYPE)
-
-    if "is_instant" in sub_enriched.columns:
-        sub_enriched["is_instant"] = sub_enriched["is_instant"].astype(bool)
-
-    return figures, sub_enriched
+    # The previous total can be a single quarter. Look it up in all corrected
+    # facts and resolve competing filings before joining to avoid a cross product.
+    lookup = ["ticker", "tag", "start", "previous_end"]
+    needed = current[lookup].drop_duplicates().rename(columns={"previous_end": "end"})
+    previous = _best_filings(facts.merge(needed, on=_FIGURE_KEY))
+    previous = previous[_FIGURE_KEY + ["value"]].rename(
+        columns={"end": "previous_end", "value": "previous_value"}
+    )
+    computed = current.merge(previous, on=lookup)
+    computed["value"] = computed["value"] - computed["previous_value"]
+    computed["start"] = computed["quarter_start"]
+    computed["is_computed"] = True
+    return computed[reported.columns]

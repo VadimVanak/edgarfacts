@@ -1,0 +1,166 @@
+import logging
+import unittest
+
+import numpy as np
+import pandas as pd
+
+from edgarfacts import build_base_figures_v2
+
+FACT_COLUMNS = ["adsh", "tag", "start", "end", "value"]
+Q1, Q2, Q3, Q4 = "2023-03-31", "2023-06-30", "2023-09-30", "2023-12-31"
+
+
+def submissions(*rows):
+    sub = pd.DataFrame(rows, columns=["adsh", "ticker", "period", "accepted"])
+    sub["ticker"] = sub["ticker"].astype("category")
+    sub["cik"] = sub["ticker"].cat.codes + 1
+    sub["amendment_adsh"] = 0
+    sub["is_amended"] = False
+    return sub
+
+
+def build(sub, rows, corrections=(), relevant_tags=None):
+    facts = pd.DataFrame(rows, columns=FACT_COLUMNS)
+    facts["tag"] = facts["tag"].astype("category")
+    outliers = pd.DataFrame(corrections, columns=FACT_COLUMNS[:-1] + ["true_value"])
+    return build_base_figures_v2(
+        logging.getLogger(__name__), facts, sub, outliers, relevant_tags=relevant_tags
+    )
+
+
+class QuarterlyFiguresTests(unittest.TestCase):
+    def setUp(self):
+        self.sub = submissions(
+            (3, "A", Q3, "2023-10-15"),
+            (1, "A", Q1, "2023-04-15"),
+            (2, "A", Q2, "2023-07-15"),
+            (4, "B", Q3, "2023-10-15"),
+        )
+
+    def test_exact_windows_per_ticker_and_tag_filter(self):
+        rows = [
+            (3, "Cash", Q3, Q3, 10),
+            (3, "Revenue", Q2, Q3, 20),
+            (3, "Costs", "2023-07-01", Q3, 30),
+            (1, "Cash", Q1, Q1, 40),
+            (4, "Cash", Q3, Q3, 50),
+            (2, "Cash", Q2, Q2, 60),
+        ]
+        self.sub.index = [9, 8, 7, 6]
+        self.sub["extra"] = "preserved"
+        figures, sub = build(self.sub, rows)
+        self.assertEqual(list(figures), FACT_COLUMNS + ["is_computed"])
+        self.assertIsInstance(figures["tag"].dtype, pd.CategoricalDtype)
+        self.assertFalse(figures["is_computed"].any())
+        self.assertCountEqual(figures["value"], [10, 20, 60])
+        pd.testing.assert_frame_equal(sub.drop(columns="start"), self.sub.loc[[9, 7]])
+        self.assertEqual(sub["start"].tolist(), [pd.Timestamp(Q2), pd.Timestamp(Q1)])
+
+        for tags in (["Revenue"], np.array(["Revenue"]), pd.Series(["Revenue"]), []):
+            with self.subTest(tags=tags):
+                figures, sub = build(self.sub, rows, relevant_tags=tags)
+                self.assertEqual(list(figures), FACT_COLUMNS + ["is_computed"])
+                self.assertEqual(figures["tag"].tolist(), list(tags))
+                self.assertEqual(sub["adsh"].tolist(), [3] if len(tags) else [])
+
+    def test_window_length_limits_and_gaps(self):
+        dates = pd.Timestamp("2020-01-01") + pd.to_timedelta([0, 83, 167, 262, 358], unit="D")
+        sub = submissions(*[(i, "A", d, d) for i, d in enumerate(dates)])
+        figures, _ = build(sub, [(i, "Cash", d, d, i) for i, d in enumerate(dates)])
+        self.assertCountEqual(figures["adsh"], [2, 3])
+
+    def test_ytd_uses_corrected_values_and_never_replaces_direct_quarters(self):
+        rows = [
+            (3, "Sales", Q1, Q3, 100),
+            (2, "Sales", Q1, "2023-06-29", 40),
+            (3, "Sales", Q3, Q3, 12),
+            (3, "Costs", Q1, Q3, 80),
+            (2, "Costs", Q1, "2023-06-29", 50),
+            (2, "Costs", Q2, Q3, 25),
+        ]
+        figures, sub = build(self.sub, rows, [(2, "Sales", Q1, "2023-06-29", 35)])
+        self.assertCountEqual(figures["value"], [65, 12, 25])
+        computed = figures.loc[figures["is_computed"]]
+        self.assertEqual(
+            computed[FACT_COLUMNS].values.tolist(),
+            [[3, "Sales", pd.Timestamp(Q2), pd.Timestamp(Q3), 65.0]],
+        )
+        self.assertEqual(sub["adsh"].tolist(), [3, 2])
+
+    def test_ytd_requires_matching_prior_total_and_valid_boundaries(self):
+        rows = [
+            (3, "Sales", Q1, Q3, 100),
+            (2, "Other", Q1, "2023-06-29", 10),
+            (4, "Sales", Q1, "2023-06-29", 20),
+            (2, "Sales", "2023-04-01", "2023-06-29", 30),
+            (2, "Sales", Q1, "2023-06-28", 40),
+            (2, "Sales", Q1, "2023-06-29", np.nan),
+            (3, "Costs", "2023-03-30", Q3, 80),
+            (2, "Costs", "2023-03-30", "2023-06-29", 50),
+        ]
+        figures, sub = build(self.sub, rows)
+        self.assertTrue(figures.empty)
+        self.assertTrue(sub.empty)
+
+    def test_ytd_duration_limit_and_competing_filings(self):
+        start = pd.Timestamp("2022-12-31")
+        for days in (375, 376):
+            with self.subTest(days=days):
+                end = start + pd.Timedelta(days=days)
+                quarter_start = end - pd.Timedelta(days=90)
+                previous_end = quarter_start - pd.Timedelta(days=1)
+                sub = submissions(
+                    (1, "A", start, "2023-02-01"),
+                    (2, "A", start + pd.Timedelta(days=90), "2023-05-01"),
+                    (3, "A", quarter_start, "2023-11-01"),
+                    (4, "A", end, "2024-02-01"),
+                    (5, "A", end, "2024-02-02"),
+                )
+                rows = [
+                    (2, "Sales", start, previous_end, 75),
+                    (3, "Sales", start, previous_end, 50),
+                    (4, "Sales", start, end, 100),
+                    (5, "Sales", start, end, 115),
+                ]
+                figures, kept = build(sub, rows)
+                # Filing 2 precedes the prior total's end. Filing 3 is a day late.
+                self.assertEqual(figures["value"].tolist(), [40] if days == 375 else [])
+                self.assertEqual(kept["adsh"].tolist(), [5] if days == 375 else [])
+
+    def test_filing_priority_for_each_tag(self):
+        sub = submissions(
+            (1, "A", Q1, "2025-01-01"),
+            (2, "A", Q2, "2023-07-01"),
+            (3, "A", Q2, "2023-07-02"),
+            (4, "A", Q3, "2023-10-01"),
+            (5, "A", Q3, "2023-10-02"),
+            (6, "A", Q4, "2024-02-01"),
+            (7, "A", "2024-03-31", "2024-01-01"),
+        )
+        rows = [(i, "Exact", Q3, Q3, i) for i in [3, 4, 5, 6]]
+        rows += [(i, "Earlier", Q2, Q3, i) for i in [1, 2, 3, 6]]
+        rows += [(i, "Fallback", Q3, Q3, i) for i in [6, 7]]
+        figures, kept = build(sub, rows)
+        self.assertEqual(
+            figures.set_index("tag")["adsh"].to_dict(), {"Exact": 5, "Earlier": 3, "Fallback": 6}
+        )
+        self.assertEqual(kept["adsh"].tolist(), [3, 5, 6])
+        self.assertEqual(kept["start"].tolist(), list(pd.to_datetime([Q1, Q2, Q3])))
+
+    def test_amendment_copy_then_conflict_removal_then_corrections(self):
+        sub = submissions(
+            (1, "A", Q1, "2023-04-15"),
+            (2, "A", Q2, "2023-07-15"),
+            (3, "A", Q2, "2023-07-20"),
+        )
+        sub.loc[1, "amendment_adsh"] = 3
+        sub.loc[1, "is_amended"] = True
+        rows = [
+            (2, "Sales", Q1, Q2, 80),
+            (2, "Costs", Q1, Q2, 20),
+            (2, "Costs", Q1, Q2, 30),
+        ]
+        corrections = [(3, "Sales", Q1, Q2, 90), (3, "Costs", Q1, Q2, 40)]
+        figures, kept = build(sub, rows, corrections)
+        self.assertEqual(figures["value"].tolist(), [90])
+        self.assertEqual(kept["adsh"].tolist(), [3])
