@@ -19,12 +19,12 @@ def submissions(*rows):
     return sub
 
 
-def build(sub, rows, corrections=(), relevant_tags=None):
+def build(sub, rows, corrections=(), relevant_tags=None, **options):
     facts = pd.DataFrame(rows, columns=FACT_COLUMNS)
     facts["tag"] = facts["tag"].astype("category")
     outliers = pd.DataFrame(corrections, columns=FACT_COLUMNS[:-1] + ["true_value"])
     return build_base_figures_v2(
-        logging.getLogger(__name__), facts, sub, outliers, relevant_tags=relevant_tags
+        logging.getLogger(__name__), facts, sub, outliers, relevant_tags=relevant_tags, **options
     )
 
 
@@ -164,3 +164,73 @@ class QuarterlyFiguresTests(unittest.TestCase):
         figures, kept = build(sub, rows, corrections)
         self.assertEqual(figures["value"].tolist(), [90])
         self.assertEqual(kept["adsh"].tolist(), [3])
+
+
+class FormulaFiguresTests(unittest.TestCase):
+    def setUp(self):
+        self.sub = submissions(
+            (1, "A", Q1, "2023-04-15"),
+            (2, "A", Q2, "2023-07-15"),
+            (3, "A", Q3, "2023-10-15"),
+            (4, "A", Q3, "2023-10-20"),
+        ).assign(version=2023)
+        self.arcs = pd.DataFrame(
+            [(2023, 2023, "Total-A-B", "Total", "[A,B]")],
+            columns=["version_from", "version_to", "formula", "selected_tag", "true_paths"],
+        )
+
+    def test_arcs_use_corrected_and_inferred_values_within_each_interval(self):
+        rows = [
+            (3, "A", Q1, Q3, 100),
+            (2, "A", Q1, "2023-06-29", 40),
+            (3, "B", Q2, Q3, 10),
+            (3, "A", Q3, Q3, 2),
+            (3, "B", Q3, Q3, 3),
+            (3, "A", Q1, Q2, 20),
+            (2, "B", Q1, Q2, 5),
+        ]
+        figures, sub = build(self.sub, rows, [(3, "B", Q2, Q3, 11)], arcs_df=self.arcs)
+        self.assertEqual(list(figures), FACT_COLUMNS + ["is_computed"])
+        self.assertEqual(figures["tag"].tolist(), ["Total", "Total"])
+        self.assertTrue(figures["is_computed"].all())
+        self.assertEqual(
+            figures.set_index("start")["value"].to_dict(),
+            {pd.Timestamp(Q2): 71.0, pd.Timestamp(Q3): 5.0},
+        )
+        self.assertEqual(sub["adsh"].tolist(), [3])
+
+    def test_keep_sources_together_and_prefer_reported_targets_across_filings(self):
+        rows = [
+            (3, "A", Q2, Q3, 2),
+            (3, "B", Q2, Q3, 3),
+            (4, "B", Q2, Q3, 6),
+            (3, "Total", Q3, Q3, 99),
+            (4, "A", Q3, Q3, 10),
+            (4, "B", Q3, Q3, 11),
+        ]
+        figures, sub = build(self.sub, rows, arcs_df=self.arcs)
+        self.assertEqual(figures.set_index("is_computed")["value"].to_dict(), {False: 99, True: 5})
+        self.assertEqual(sub["adsh"].tolist(), [3])
+
+    def test_builtin_instant_and_input_tag_filter(self):
+        rows = [(2, "AssetsCurrent", Q2, Q2, 12), (2, "AssetsNoncurrent", Q2, Q2, 30)]
+        figures, _ = build(self.sub, rows, arcs_df="built-in")
+        self.assertIsInstance(figures["tag"].dtype, pd.CategoricalDtype)
+        assets = figures.loc[figures["tag"] == "Assets"]
+        self.assertEqual(assets["value"].tolist(), [42.0])
+        self.assertEqual(assets["is_computed"].tolist(), [True])
+        self.assertTrue((assets["start"] == assets["end"]).all())
+
+        filtered, _ = build(self.sub, rows, relevant_tags=["AssetsCurrent"], arcs_df="built-in")
+        self.assertEqual(filtered["tag"].tolist(), ["AssetsCurrent"])
+
+    def test_version_only_required_for_arcs(self):
+        rows = [(2, "A", Q2, Q2, 1)]
+        sub = self.sub.drop(columns="version")
+        self.assertEqual(build(sub, rows)[0]["value"].tolist(), [1])
+        with self.assertRaisesRegex(ValueError, "version"):
+            build(sub, rows, arcs_df=self.arcs)
+        with self.assertRaisesRegex(ValueError, "built-in"):
+            build(sub, rows, arcs_df="other")
+        with self.assertRaisesRegex(TypeError, "arcs_df"):
+            build(sub, rows, arcs_df=True)

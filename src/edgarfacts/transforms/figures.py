@@ -47,6 +47,7 @@ from .periods import infer_reporting_windows, compute_period_values, compute_ins
 
 from edgarfacts.transforms.taxonomy.reader import read_taxonomy_arcs_many
 from edgarfacts.transforms.compute.arcs_apply import apply_arcs_by_version
+from edgarfacts.transforms.compute.formula_arcs import apply_formula_arcs, read_builtin_arcs
 
 import gc
 
@@ -282,6 +283,7 @@ def build_base_figures_v2(
     sub_df: pd.DataFrame,
     outlier_df: pd.DataFrame,
     relevant_tags: Optional[Union[list[str], np.ndarray, pd.Series]] = None,
+    arcs_df: Optional[Union[pd.DataFrame, str]] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
     Build figures and enriched submissions using supplied outlier corrections.
@@ -290,15 +292,22 @@ def build_base_figures_v2(
     (adsh, tag, start, end). A matching true_value replaces the fact value,
     or removes the fact if missing. Unmatched facts retain their values.
 
-    Optionally restrict corrected facts to relevant_tags. Return figures with
-    columns adsh, tag, start, end, value and is_computed (True for differences
-    of year-to-date values), plus the contributing submissions with a start
-    column based on consecutive report dates for each ticker.
+    Optionally restrict corrected facts to relevant_tags. Pass a formula table
+    or "built-in" as arcs_df to compute and return its selected tags. None
+    skips formula arcs. Return adsh, tag, start, end, value and is_computed
+    (True for YTD differences and formula results), plus the contributing
+    submissions with a start based on consecutive report dates for each ticker.
     """
     _ensure_facts_schema(facts_df)
     _ensure_sub_schema(sub_df)
     if "ticker" not in sub_df:
         raise ValueError("sub_df missing required columns: ['ticker']")
+    if isinstance(arcs_df, str):
+        if arcs_df != "built-in":
+            raise ValueError("The only supported arcs_df string is 'built-in'.")
+        arcs_df = read_builtin_arcs()
+    elif arcs_df is not None and not isinstance(arcs_df, pd.DataFrame):
+        raise TypeError("arcs_df must be a DataFrame, 'built-in', or None.")
     keys = ["adsh", "tag", "start", "end"]
     missing = sorted(set(keys + ["true_value"]) - set(outlier_df.columns))
     if missing:
@@ -365,8 +374,16 @@ def build_base_figures_v2(
 
     computed = _infer_quarters(facts, current, reported)
     del facts, current
-    selected = _best_filings(pd.concat([reported, computed], ignore_index=True))
-    figures = selected[keys + ["value", "is_computed"]].reset_index(drop=True)
+    rows = pd.concat([reported, computed], ignore_index=True)
+    del reported, computed
+    columns = keys + ["value", "is_computed"]
+    if arcs_df is not None:
+        # Keep each filing's sources together until its formulas have run.
+        rows = rows[columns].drop_duplicates(keys)
+        rows = apply_formula_arcs(rows, sub_df, arcs_df, logger=logger)
+        rows = rows.merge(filings.drop_duplicates(), on="adsh")
+    selected = _best_filings(rows, prefer_reported=arcs_df is not None)
+    figures = selected[columns].reset_index(drop=True)
     logger.info("Figures computed")    
     
     keep = filings["adsh"].isin(figures["adsh"])
@@ -384,13 +401,18 @@ def _quarter_windows(filings: pd.DataFrame) -> pd.DataFrame:
     return periods.loc[days.between(84, 95)].rename(columns={"period": "end"})
 
 
-def _best_filings(rows: pd.DataFrame) -> pd.DataFrame:
-    """Prefer the latest period at or before end, then the latest acceptance."""
+def _best_filings(rows: pd.DataFrame, *, prefer_reported: bool = False) -> pd.DataFrame:
+    """Prefer reported values, then the latest eligible period and acceptance."""
     # Later periods all rank equally below exact and earlier matches.
     eligible = rows["period"].where(rows["period"] <= rows["end"])
+    priority = ["_eligible", "accepted", "adsh"]
+    ascending = [False, False, False]
+    if prefer_reported:
+        priority.insert(0, "is_computed")
+        ascending.insert(0, True)
     return (
         rows.assign(_eligible=eligible)
-        .sort_values(["_eligible", "accepted", "adsh"], ascending=False, na_position="last")
+        .sort_values(priority, ascending=ascending, na_position="last")
         .drop_duplicates(_FIGURE_KEY)
         .drop(columns="_eligible")
     )

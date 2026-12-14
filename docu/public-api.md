@@ -246,7 +246,7 @@ Submissions plus inferred reporting windows:
 
 ```python
 figures_df, sub_enriched_df = build_base_figures_v2(
-    logger, facts_df, sub_df, outlier_df, relevant_tags=None
+    logger, facts_df, sub_df, outlier_df, relevant_tags=None, arcs_df=None
 )
 ```
 
@@ -256,7 +256,7 @@ It then matches corrections on `adsh`, `tag`, `start`, and `end`.
 A numeric `true_value` replaces the fact's value, including zero.
 A matching `NaN` removes the fact. Supply one distinct `true_value` per key
 or an empty table with the five required columns. V2 skips automatic outlier
-detection, magnitude filtering, and calculation arcs.
+detection and magnitude filtering.
 
 Pass a list, NumPy array, or pandas Series as `relevant_tags` to select tags.
 `None` keeps all tags and an empty collection selects none.
@@ -279,10 +279,43 @@ the end, then the latest earlier period. It uses the latest acceptance to
 break ties or when neither match exists. This also applies when choosing
 between previous totals.
 
+### Optional formula arcs
+
+Omit `arcs_df` or pass `None` to skip formula arcs. Pass `arcs_df="built-in"`
+to use the [packaged formulas](../src/edgarfacts/transforms/compute/arcs.csv)
+or supply a DataFrame with the same columns. Both modes use `sub_df["version"]`
+to select rules from `version_from` through `version_to`, inclusive.
+
+For example, this rule computes assets when both components are present.
+
+```python
+arcs_df = pd.DataFrame(
+    [(2008, 2025, "Assets-AssetsCurrent-AssetsNoncurrent", "Assets",
+      "[AssetsCurrent,AssetsNoncurrent]")],
+    columns=["version_from", "version_to", "formula", "selected_tag", "true_paths"],
+)
+```
+
+Each formula sums to zero. V2 solves for `selected_tag` using only values with
+the same `adsh`, `start`, and `end`. An instant (`start == end`) and a quarter
+ending on that date stay separate. Formulas run after YTD subtraction and
+before filing selection. Reported targets take priority across filings.
+
+In `true_paths`, commas combine conditions, `~` requires absence, and `|`
+separates alternatives. The target counts as present when checking a path.
+An empty cell disables the rule. `[]` accepts any path. At least one source
+must have a value. Other missing sources count as zero. Computed values can
+supply subsequent formulas.
+
+**With arcs enabled, the output contains only tags listed in `selected_tag`.**
+The earlier `relevant_tags` filter applies to inputs, so include any source
+tags needed by the formulas.
+
 ### Returns
 
 * `figures_df` has columns `adsh`, `tag`, `start`, `end`, `value`, and `is_computed`.
-  Computed quarters use the current total's `adsh` and have `is_computed=True`.
+  Quarters inferred from YTD totals use the current total's `adsh`.
+  Both inferred quarters and formula results have `is_computed=True`.
   Instants have `start == end`.
 * `sub_enriched_df` retains input rows whose `adsh` appears in the figures.
   Its additional `start` column corresponds to the submission's own ticker and
