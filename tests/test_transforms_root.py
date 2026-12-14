@@ -274,7 +274,7 @@ class FiguresAndConfigTests(unittest.TestCase):
 
         # V2 keeps large values even for ordinary tags and only applies supplied corrections.
         facts["tag"] = pd.Categorical(["Revenue", "Costs", "Assets"])
-        facts["start"] = pd.Timestamp("2023-09-30")
+        facts["start"] = pd.Timestamp("2023-10-01")
         facts.loc[2, "start"] = facts.loc[2, "end"]
         sub = pd.DataFrame(
             {

@@ -298,7 +298,7 @@ def build_base_figures_v2(
     or "built-in" as arcs_df to compute and return its selected tags. None
     skips formula arcs. Return adsh, tag, start, end, value and is_computed
     (True for YTD differences and formula results), plus the contributing
-    submissions with a start based on consecutive report dates for each ticker.
+    submissions with a start one day after the ticker's prior adjusted period.
 
     For shares_outstanding_tag, keep the latest reported instant per adsh
     after input filtering, regardless of quarter windows or formula selection.
@@ -358,8 +358,8 @@ def build_base_figures_v2(
     filings["adsh"] = filings["adsh"].astype("int64")
     filings["period"] = filings["period"].astype(config.DATETIME_DTYPE)
     filings["accepted"] = pd.to_datetime(filings["accepted"])
-    windows = _quarter_windows(filings)
     facts = facts.merge(filings.drop_duplicates(), on="adsh", how="inner")
+    windows = _quarter_windows(filings, facts)
     logger.info("Quarter windows computed")    
 
     # Cover-page share counts can be dated after the reporting period.
@@ -374,7 +374,8 @@ def build_base_figures_v2(
 
     # Each valid end has exactly one quarter start for this ticker.
     candidates = facts.merge(
-        windows.rename(columns={"start": "quarter_start"}), on=["ticker", "end"]
+        windows[["ticker", "end", "start"]].rename(columns={"start": "quarter_start"}),
+        on=["ticker", "end"],
     )
     instant = candidates["start"] == candidates["end"]
     quarterly = candidates["start"] == candidates["quarter_start"]
@@ -409,17 +410,32 @@ def build_base_figures_v2(
     
     keep = filings["adsh"].isin(figures["adsh"])
     sub_enriched = sub_df.loc[keep].copy()
-    starts = windows.set_index(["ticker", "end"])["start"]
+    starts = windows.set_index(["ticker", "period"])["start"]
     periods = pd.MultiIndex.from_frame(filings.loc[keep, ["ticker", "period"]])
     sub_enriched["start"] = starts.reindex(periods).array
     return figures, sub_enriched
 
 
-def _quarter_windows(filings: pd.DataFrame) -> pd.DataFrame:
+def _quarter_windows(filings: pd.DataFrame, facts: pd.DataFrame) -> pd.DataFrame:
+    counts = (
+        facts.loc[facts["start"] != facts["end"], ["ticker", "end"]]
+        .groupby(["ticker", "end"], observed=True, sort=False)
+        .size()
+    )
     periods = filings[["ticker", "period"]].drop_duplicates().sort_values(["ticker", "period"])
-    periods["start"] = periods.groupby("ticker", observed=True)["period"].shift()
-    days = (periods["period"] - periods["start"]).dt.days
-    return periods.loc[days.between(84, 95)].rename(columns={"period": "end"})
+    # Search backward from the period date. The first maximum wins ties, including all zeros.
+    offsets = np.arange(7, dtype="timedelta64[D]")
+    frequencies = []
+    for offset in offsets:
+        keys = pd.MultiIndex.from_arrays([periods["ticker"], periods["period"] - offset])
+        frequencies.append(counts.reindex(keys, fill_value=0).to_numpy())
+
+    # Keep the original period for the submission lookup.
+    periods["end"] = periods["period"] - offsets[np.argmax(frequencies, axis=0)]
+    previous_end = periods.groupby("ticker", observed=True)["end"].shift()
+    periods["start"] = previous_end + np.timedelta64(1, "D")
+    days = (periods["end"] - periods["start"]).dt.days
+    return periods.loc[days.between(84, 95)]
 
 
 def _best_filings(rows: pd.DataFrame, *, prefer_reported: bool = False) -> pd.DataFrame:
