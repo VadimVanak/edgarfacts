@@ -264,10 +264,15 @@ Pass a list, NumPy array, or pandas Series as `relevant_tags` to select tags.
 
 ### Quarter selection
 
-For each ticker, consecutive distinct submission periods 84–95 days apart
-define a window. The earlier period is the exact start. For example, March 31
-and June 30 define a window starting March 31. A duration must match both
-dates. An instant must match the window end, except for `shares_outstanding_tag`.
+For each ticker and distinct submission period, V2 counts duration facts ending
+on the period date or any of the six preceding days. It uses the most frequent
+end date, breaking ties in favor of the latest date. If there are no matches,
+it keeps the submission period date.
+
+Each window starts the day after the previous adjusted end. For example, March 31
+and June 30 give a window from April 1 through June 30. V2 keeps windows where
+the end minus the start is 84–95 days. A duration must match both dates.
+An instant must match the window end, except for `shares_outstanding_tag`.
 
 For shares outstanding, V2 keeps the reported instant with the latest `end`
 per `adsh` after corrections and `relevant_tags` filtering. It preserves the
@@ -278,7 +283,7 @@ For a missing duration, V2 can subtract two year-to-date totals for the same
 ticker, tag and year-to-date start. The current total must span 96–375 days,
 start on a valid window start and end on the target window end. The previous
 total must end one day before the target window starts. In the example above,
-the previous total must end March 30. A reported quarter always takes priority.
+the previous total must end March 31. A reported quarter always takes priority.
 
 For each ticker, tag, start and end, V2 prefers a filing whose period equals
 the end, then the latest earlier period. It uses the latest acceptance to
