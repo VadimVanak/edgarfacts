@@ -333,6 +333,7 @@ def build_base_figures_v2(
         if corrections.hasnans:
             facts = facts.loc[~matched | facts["value"].notna()]
         del corrections, positions, matched
+    logger.info("Corrections applied")    
 
     if relevant_tags is not None:
         facts = facts.loc[facts["tag"].isin(relevant_tags)]
@@ -345,6 +346,7 @@ def build_base_figures_v2(
     filings["accepted"] = pd.to_datetime(filings["accepted"])
     windows = _quarter_windows(filings)
     facts = facts.merge(filings.drop_duplicates(), on="adsh", how="inner")
+    logger.info("Quarter windows computed")    
 
     # Each valid end has exactly one quarter start for this ticker.
     candidates = facts.merge(
@@ -365,7 +367,8 @@ def build_base_figures_v2(
     del facts, current
     selected = _best_filings(pd.concat([reported, computed], ignore_index=True))
     figures = selected[keys + ["value", "is_computed"]].reset_index(drop=True)
-
+    logger.info("Figures computed")    
+    
     keep = filings["adsh"].isin(figures["adsh"])
     sub_enriched = sub_df.loc[keep].copy()
     starts = windows.set_index(["ticker", "end"])["start"]
