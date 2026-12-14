@@ -245,19 +245,50 @@ Submissions plus inferred reporting windows:
 ## 5a) `build_base_figures_v2(...)`
 
 ```python
-figures_df, sub_enriched_df = build_base_figures_v2(logger, facts_df, sub_df, outlier_df)
+figures_df, sub_enriched_df = build_base_figures_v2(
+    logger, facts_df, sub_df, outlier_df, relevant_tags=None
+)
 ```
 
-The first three arguments and both return tables follow the schemas above.
-After processing amendments and removing conflicting facts, v2 matches each fact
-to `outlier_df` on all four columns `adsh`, `tag`, `start`, and `end`.
-A numeric `true_value` replaces the fact's value, including when it is zero.
-A matching `NaN` removes the fact before reporting windows are inferred.
-Unmatched facts keep their values. Extra columns in `outlier_df` are ignored.
-Supply one distinct `true_value` per key, or an empty table with the five required columns.
+Use the inputs described for `build_base_figures` and include `ticker` in `sub_df`.
+V2 copies missing facts to amendments and removes contradictory duplicates.
+It then matches corrections on `adsh`, `tag`, `start`, and `end`.
+A numeric `true_value` replaces the fact's value, including zero.
+A matching `NaN` removes the fact. Supply one distinct `true_value` per key
+or an empty table with the five required columns. V2 skips automatic outlier
+detection, magnitude filtering, and calculation arcs.
 
-V2 skips automatic outlier detection, magnitude filtering, and calculation arcs.
-Every output row has `is_computed=False`.
+Pass a list, NumPy array, or pandas Series as `relevant_tags` to select tags.
+`None` keeps all tags and an empty collection selects none.
+
+### Quarter selection
+
+For each ticker, consecutive distinct submission periods 84–95 days apart
+define a window. The earlier period is the exact start. For example, March 31
+and June 30 define a window starting March 31. An instant must match the
+window end. A duration must match both dates.
+
+For a missing duration, V2 can subtract two year-to-date totals for the same
+ticker, tag and year-to-date start. The current total must span 96–375 days,
+start on a valid window start and end on the target window end. The previous
+total must end one day before the target window starts. In the example above,
+the previous total must end March 30. A reported quarter always takes priority.
+
+For each ticker, tag, start and end, V2 prefers a filing whose period equals
+the end, then the latest earlier period. It uses the latest acceptance to
+break ties or when neither match exists. This also applies when choosing
+between previous totals.
+
+### Returns
+
+* `figures_df` has columns `adsh`, `tag`, `start`, `end`, `value`, and `is_computed`.
+  Computed quarters use the current total's `adsh` and have `is_computed=True`.
+  Instants have `start == end`.
+* `sub_enriched_df` retains input rows whose `adsh` appears in the figures.
+  Its additional `start` column corresponds to the submission's own ticker and
+  period. It is `NaT` if that period has no valid window.
+
+Use `build_base_figures` for the wide input required by `transform_and_pivot_figures`.
 
 ---
 

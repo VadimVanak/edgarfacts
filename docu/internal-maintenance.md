@@ -149,6 +149,11 @@ Expected logical schema:
 
 Do not rename these columns without coordinated API/version changes.
 
+`build_base_figures_v2` returns `adsh`, `tag`, `start`, `end`, `value`, and
+`is_computed` alongside the contributing submissions with their window starts.
+Its tests in `tests/test_figures_v2.py` cover calendar boundaries, filing
+priority and subtraction of year-to-date totals.
+
 ---
 
 ## 5) Safe change strategy by layer
@@ -174,7 +179,7 @@ When changing period logic or imputation:
 - Validate amendment-adjusted values are not overwritten by stale originals.
 - Confirm yearly shift mapping (`adsh_py`) still follows tolerance semantics.
 - Preserve output suffix semantics in pivot stage (`_q`, `_q_py`, `_a`, `_a_py`).
-- Keep `is_instant` present through figure transforms and tests; quarterly/annual reconstruction rules now branch on that flag.
+- Keep `is_instant` in the wide `build_base_figures` pipeline for quarterly and annual reconstruction. V2 identifies instants by `start == end`.
 
 Common failure mode: subtle off-by-one window boundaries.  
 Mitigation: regression checks against existing hard-coded reference rows.

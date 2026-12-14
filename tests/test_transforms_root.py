@@ -274,15 +274,17 @@ class FiguresAndConfigTests(unittest.TestCase):
 
         # V2 keeps large values even for ordinary tags and only applies supplied corrections.
         facts["tag"] = pd.Categorical(["Revenue", "Costs", "Assets"])
+        facts["start"] = pd.Timestamp("2023-09-30")
         facts.loc[2, "start"] = facts.loc[2, "end"]
         sub = pd.DataFrame(
             {
-                "adsh": [1],
-                "cik": [100],
-                "period": ["2023-12-31"],
-                "accepted": ["2024-01-31"],
-                "amendment_adsh": [0],
-                "is_amended": [False],
+                "adsh": [1, 2],
+                "ticker": ["ABC", "ABC"],
+                "cik": [100, 100],
+                "period": ["2023-12-31", "2023-09-30"],
+                "accepted": ["2024-01-31", "2023-10-31"],
+                "amendment_adsh": [0, 0],
+                "is_amended": [False, False],
             }
         )
         outliers = facts.copy()
@@ -291,7 +293,7 @@ class FiguresAndConfigTests(unittest.TestCase):
 
         figures, _ = build_base_figures_v2(_Logger(), facts, sub, outliers)
         self.assertEqual(
-            figures.set_index("tag")["reported_figure"].to_dict(),
+            figures.set_index("tag")["value"].to_dict(),
             {"Revenue": 0.0, "Assets": MAX_ABS_FIGURE_VALUE * 10},
         )
         self.assertFalse(figures["is_computed"].any())
