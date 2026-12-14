@@ -246,7 +246,8 @@ Submissions plus inferred reporting windows:
 
 ```python
 figures_df, sub_enriched_df = build_base_figures_v2(
-    logger, facts_df, sub_df, outlier_df, relevant_tags=None, arcs_df=None
+    logger, facts_df, sub_df, outlier_df, relevant_tags=None, arcs_df=None,
+    shares_outstanding_tag="EntityCommonStockSharesOutstanding",
 )
 ```
 
@@ -265,8 +266,13 @@ Pass a list, NumPy array, or pandas Series as `relevant_tags` to select tags.
 
 For each ticker, consecutive distinct submission periods 84–95 days apart
 define a window. The earlier period is the exact start. For example, March 31
-and June 30 define a window starting March 31. An instant must match the
-window end. A duration must match both dates.
+and June 30 define a window starting March 31. A duration must match both
+dates. An instant must match the window end, except for `shares_outstanding_tag`.
+
+For shares outstanding, V2 keeps the reported instant with the latest `end`
+per `adsh` after corrections and `relevant_tags` filtering. It preserves the
+actual date even if the filing has no valid window. Two filings that report
+shares on the same date each keep their own count.
 
 For a missing duration, V2 can subtract two year-to-date totals for the same
 ticker, tag and year-to-date start. The current total must span 96–375 days,
@@ -307,7 +313,8 @@ An empty cell disables the rule. `[]` accepts any path. At least one source
 must have a value. Other missing sources count as zero. Computed values can
 supply subsequent formulas.
 
-**With arcs enabled, the output contains only tags listed in `selected_tag`.**
+With arcs enabled, V2 returns tags listed in `selected_tag` plus the latest
+reported shares outstanding per filing.
 The earlier `relevant_tags` filter applies to inputs, so include any source
 tags needed by the formulas.
 

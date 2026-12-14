@@ -7,6 +7,7 @@ import pandas as pd
 from edgarfacts import build_base_figures_v2
 
 FACT_COLUMNS = ["adsh", "tag", "start", "end", "value"]
+SHARES = "EntityCommonStockSharesOutstanding"
 Q1, Q2, Q3, Q4 = "2023-03-31", "2023-06-30", "2023-09-30", "2023-12-31"
 
 
@@ -62,6 +63,42 @@ class QuarterlyFiguresTests(unittest.TestCase):
                 self.assertEqual(list(figures), FACT_COLUMNS + ["is_computed"])
                 self.assertEqual(figures["tag"].tolist(), list(tags))
                 self.assertEqual(sub["adsh"].tolist(), [3] if len(tags) else [])
+
+    def test_latest_shares_per_filing_even_without_a_window(self):
+        date = "2023-07-10"
+        rows = [
+            (2, SHARES, date, date, 20),
+            (2, SHARES, Q2, Q2, 15),
+            (3, SHARES, date, date, 30),
+            (4, SHARES, Q3, Q3, 40),
+            (2, "Cash", date, date, 50),
+        ]
+        figures, kept = build(self.sub, rows)
+        self.assertCountEqual(
+            list(figures[FACT_COLUMNS].itertuples(index=False, name=None)),
+            [
+                (2, SHARES, pd.Timestamp(date), pd.Timestamp(date), 20),
+                (3, SHARES, pd.Timestamp(date), pd.Timestamp(date), 30),
+                (4, SHARES, pd.Timestamp(Q3), pd.Timestamp(Q3), 40),
+            ],
+        )
+        self.assertFalse(figures["is_computed"].any())
+        self.assertEqual(kept["adsh"].tolist(), [3, 2, 4])
+        self.assertTrue(pd.isna(kept.set_index("adsh").at[4, "start"]))
+
+    def test_custom_shares_tag_uses_corrected_and_filtered_facts(self):
+        rows = [
+            (3, "Shares", Q3, Q3, 30),
+            (3, "Shares", Q1, Q1, 10),
+            (3, SHARES, Q1, Q1, 50),
+        ]
+        corrections = [(3, "Shares", Q3, Q3, np.nan), (3, "Shares", Q1, Q1, 12)]
+        figures, _ = build(self.sub, rows, corrections, shares_outstanding_tag="Shares")
+        self.assertEqual(figures["tag"].tolist(), ["Shares"])
+        self.assertEqual(figures["value"].tolist(), [12])
+
+        filtered, _ = build(self.sub, rows, relevant_tags=["Shares"])
+        self.assertEqual(filtered["value"].tolist(), [30])
 
     def test_window_length_limits_and_gaps(self):
         dates = pd.Timestamp("2020-01-01") + pd.to_timedelta([0, 83, 167, 262, 358], unit="D")
@@ -223,6 +260,21 @@ class FormulaFiguresTests(unittest.TestCase):
 
         filtered, _ = build(self.sub, rows, relevant_tags=["AssetsCurrent"], arcs_df="built-in")
         self.assertEqual(filtered["tag"].tolist(), ["AssetsCurrent"])
+
+    def test_builtin_arcs_keep_latest_reported_shares_alongside_computed_tags(self):
+        date = "2023-07-10"
+        rows = [
+            (2, "AssetsCurrent", Q2, Q2, 12),
+            (2, "AssetsNoncurrent", Q2, Q2, 30),
+            (2, SHARES, Q2, Q2, 15),
+            (2, SHARES, date, date, 20),
+        ]
+        figures, _ = build(self.sub, rows, arcs_df="built-in")
+        self.assertIsInstance(figures["tag"].dtype, pd.CategoricalDtype)
+        self.assertEqual(figures.loc[figures["tag"] == "Assets", "value"].tolist(), [42])
+        shares = figures.loc[figures["tag"] == SHARES]
+        self.assertEqual(shares["value"].tolist(), [20])
+        self.assertFalse(shares["is_computed"].any())
 
     def test_version_only_required_for_arcs(self):
         rows = [(2, "A", Q2, Q2, 1)]
