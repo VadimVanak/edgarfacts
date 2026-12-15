@@ -316,7 +316,6 @@ def extract_submissions_and_facts_delta(
 
     delta_sub_raw = current_bulk_sub[~current_bulk_sub["adsh"].isin(known_adsh)].copy()
     logger.info(f"{len(delta_sub_raw)} new submissions found")
-    print(delta_sub_raw['adsh'])
 
     if len(delta_sub_raw) == 0:
         logger.info("No new bulk submissions found.")
