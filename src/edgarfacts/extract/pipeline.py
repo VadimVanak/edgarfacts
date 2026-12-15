@@ -295,7 +295,7 @@ def extract_submissions_and_facts_delta(
     logger.info(f"Bulk submissions before historical-universe filter: {len(current_bulk_sub)}")
 
     # Remove submissions older than the delta lookback boundary.
-    # current_bulk_sub = current_bulk_sub[current_bulk_sub["period"] >= min_supported_period].copy()
+    current_bulk_sub = current_bulk_sub[current_bulk_sub["period"] >= min_supported_period].copy()
 
     logger.info(
         "Bulk submission period range after filter: "
