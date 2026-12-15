@@ -141,6 +141,36 @@ class ExtractTickerListTests(unittest.TestCase):
                 if not symbols:
                     read.assert_not_called()
 
+    def test_delta_includes_old_period_amendments_accepted_since_cutoff(self):
+        previous = self.submissions.iloc[:1].drop(columns="file").assign(ticker="msft")
+        # The previous acceptance in May 2025 puts the cutoff at October 1, 2024.
+        bulk = self.submissions.drop(columns="version").assign(
+            adsh=[201, 202, 203],
+            form="10-Q/A",
+            period=pd.Timestamp("2020-03-31"),
+            accepted=pd.to_datetime(
+                ["2024-09-30 23:59:59", "2024-10-01 00:00:00", "2025-05-02 12:00:00"]
+            ),
+        )
+        amendment_facts = self.facts.iloc[1:].assign(
+            adsh=[202, 203], start=pd.Timestamp("2020-01-01"), end=pd.Timestamp("2020-03-31")
+        )
+        fetcher = Mock()
+        fetcher.fetch.return_value = None
+        with (
+            patch.object(pipeline, "read_tickers", return_value=self.tickers),
+            patch.object(pipeline, "read_tags", return_value=np.array(["Revenue"])),
+            patch.object(pipeline, "read_submissions_2", return_value=bulk),
+            patch.object(pipeline, "read_missing_figures", return_value=amendment_facts) as extract,
+        ):
+            _, sub = extract_submissions_and_facts_delta(
+                fetcher, Mock(), self.facts.iloc[:1], previous, ticker_list=["msft", "aapl", "tsla"]
+            )
+
+        extract.assert_called_once()
+        self.assertEqual(set(extract.call_args.kwargs["sub"]["adsh"]), {202, 203})
+        self.assertEqual(set(sub["adsh"]), {101, 202, 203})
+
     def test_delta_limits_new_filings_and_preserves_history(self):
         previous = self.submissions.iloc[:1].drop(columns="file").assign(ticker="msft")
         bulk_rows = self.submissions.iloc[:0].drop(columns="version")
