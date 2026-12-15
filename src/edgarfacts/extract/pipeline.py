@@ -150,6 +150,18 @@ def _finalize_submissions(sub: pd.DataFrame, ticker_list: Optional[list[str]]) -
     return sub[_SUBMISSION_COLUMNS]
 
 
+def _finalize_extraction(df: pd.DataFrame, sub: pd.DataFrame, logger):
+    """Keep distinct facts and preserve all submission rows, including shared accessions."""
+    df = df.drop_duplicates(
+        subset=["adsh", "tag", "start", "end", "value"],
+        keep="last",
+        ignore_index=True,
+    )
+    logger.info(f"Final facts count: {len(df)}")
+    logger.info(f"Final submissions count: {len(sub)}")
+    return df, sub
+
+
 def extract_submissions_and_facts_internal(
     fetcher: URLFetcher, logger, ticker_list: Optional[list[str]] = None
 ):
@@ -241,9 +253,8 @@ def extract_submissions_and_facts_delta(
     tickers = _read_selected_tickers(fetcher, ticker_list)
     logger.info(f"{len(tickers)} tickers loaded")
     if ticker_list is not None and tickers.empty:
-        if not ticker_list:
-            return prev_df, prev_sub
-        return prev_df, _finalize_submissions(prev_sub, ticker_list)
+        sub = _finalize_submissions(prev_sub, ticker_list) if ticker_list else prev_sub
+        return _finalize_extraction(prev_df, sub, logger)
 
     # 2) Tags
     tag_list = read_tags(fetcher)
@@ -320,9 +331,7 @@ def extract_submissions_and_facts_delta(
     if len(delta_sub_raw) == 0:
         logger.info("No new bulk submissions found.")
         sub = _finalize_submissions(prev_sub, ticker_list)
-        logger.info(f"Final submissions count: {len(sub)}")
-        logger.info(f"Final facts count: {len(prev_df)}")
-        return prev_df.reset_index(drop=True), sub.reset_index(drop=True)
+        return _finalize_extraction(prev_df, sub.reset_index(drop=True), logger)
 
     # 6) Enrich version info only for new submissions.
     delta_sub = update_version_info(delta_sub_raw, fetcher=fetcher, logger=logger)
@@ -364,26 +373,14 @@ def extract_submissions_and_facts_delta(
         )
 
         df = pd.concat([prev_df, delta_df], ignore_index=True)
-        df = df.drop_duplicates(
-            subset=["adsh", "tag", "start", "end", "value"],
-            keep="last",
-        )
         df = normalize_facts_dtypes(df, tag_list)
+        sub = pd.concat([prev_sub, delta_sub], ignore_index=True)
     else:
         logger.info("No new facts extracted for delta submissions")
-        delta_sub = delta_sub.iloc[0:0].copy()
-        df = normalize_facts_dtypes(prev_df, tag_list)
-
-    # 11) Combine with previous submissions only after removing delta submissions
-    # that did not produce facts.
-    sub = pd.concat([prev_sub, delta_sub], ignore_index=True)
-    sub = sub.drop_duplicates(subset=["adsh"], keep="last")
+        df, sub = prev_df, prev_sub
 
     sub = _finalize_submissions(sub, ticker_list)
-    logger.info(f"Final facts count: {len(df)}")
-    logger.info(f"Final submissions count: {len(sub)}")
-
-    return df.reset_index(drop=True), sub.reset_index(drop=True)
+    return _finalize_extraction(df, sub.reset_index(drop=True), logger)
 
 
 def extract_submissions_and_facts(
@@ -411,23 +408,19 @@ def extract_submissions_and_facts(
     Returns
     -------
     (df, sub)
-        df: facts dataframe (adsh, tag, start, end, value)
-        sub: submissions dataframe (10 columns, incl. ticker categorical)
+        df: distinct facts by (adsh, tag, start, end, value), keeping the last occurrence.
+        sub: submissions dataframe (10 columns, incl. ticker categorical).
+        Multiple submission rows can share an adsh.
     """
     fetcher = URLFetcher(logger)
 
     if prev_df is None or prev_sub is None:
         logger.info("Running extraction pipeline in full mode")
         df, sub = extract_submissions_and_facts_internal(fetcher, logger, ticker_list=ticker_list)
-        if ticker_list is not None and sub.empty:
-            return df, sub
-
-        # Pull missing figures for all submissions, including the supplemental rows.
-        df = read_missing_figures_2(fetcher, logger, df, sub).reset_index(drop=True)
-        logger.info(f"Final submissions count: {len(sub)}")
-        logger.info(f"Final facts count: {len(df)}")
-
-        return df, sub
+        if ticker_list is None or not sub.empty:
+            # Pull missing figures for all submissions, including the supplemental rows.
+            df = read_missing_figures_2(fetcher, logger, df, sub)
+        return _finalize_extraction(df, sub, logger)
 
     return extract_submissions_and_facts_delta(
         fetcher=fetcher,

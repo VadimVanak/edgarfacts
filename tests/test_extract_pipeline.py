@@ -80,6 +80,61 @@ class ExtractTickerListTests(unittest.TestCase):
                 self.assertEqual(set(sub.loc[sub["adsh"].isin(df["adsh"]), "cik"]), set(ciks))
                 pd.testing.assert_frame_equal(fallback.call_args.args[3], sub)
 
+    def test_full_deduplicates_facts_after_fallback_and_keeps_shared_accessions(self):
+        submissions = self.submissions.iloc[[0, 0, 1]].assign(adsh=101)
+        bulk = submissions.drop(columns="version")
+        facts = self.facts.assign(adsh=101, value=[10.0, 20.0, 10.0])
+        with (
+            patch.object(pipeline, "read_tickers", return_value=self.tickers),
+            patch.object(pipeline, "read_periods", return_value=self.periods),
+            patch.object(pipeline, "read_tags", return_value=np.array(["Revenue"])),
+            patch.object(pipeline, "load_facts", return_value=facts.iloc[:0]),
+            patch.object(pipeline, "read_submissions_parallel", return_value=submissions),
+            patch.object(pipeline, "read_submissions_2", return_value=bulk),
+            patch.object(pipeline, "read_missing_figures_2", return_value=facts),
+        ):
+            df, sub = extract_submissions_and_facts(Mock(), ticker_list=["msft", "aapl"])
+
+        self.assertEqual(df["value"].tolist(), [20.0, 10.0])
+        self.assertCountEqual(zip(sub["adsh"], sub["cik"]), [(101, 1), (101, 1), (101, 2)])
+
+    def test_delta_deduplicates_facts_and_keeps_shared_accessions_on_all_paths(self):
+        previous = self.submissions.iloc[[0, 0, 1]].drop(columns="file").assign(
+            adsh=101, ticker=["msft", "msft", "aapl"]
+        )
+        facts = self.facts.assign(adsh=101, value=[10.0, 20.0, 10.0])
+        new = self.submissions.iloc[:2].assign(adsh=201)
+        new_facts = self.facts.iloc[:2].assign(adsh=201)
+        symbols = ["msft", "aapl"]
+        for selected, rows, extracted in [
+            ([], new, None),
+            (["unknown"], new, None),
+            (symbols, new.iloc[:0], None),
+            (symbols, new, None),
+            (symbols, new, new_facts),
+        ]:
+            bulk = rows.drop(columns="version")
+            versioned = rows.drop(columns="file")
+            with (
+                self.subTest(selected=selected, rows=len(rows), has_facts=extracted is not None),
+                patch.object(pipeline, "read_tickers", return_value=self.tickers),
+                patch.object(pipeline, "read_tags", return_value=np.array(["Revenue"])),
+                patch.object(pipeline, "read_submissions_2", return_value=bulk),
+                patch.object(pipeline, "update_version_info", return_value=versioned),
+                patch.object(pipeline, "read_missing_figures", return_value=extracted),
+            ):
+                df, sub = extract_submissions_and_facts(
+                    Mock(), ticker_list=selected, prev_df=facts, prev_sub=previous
+                )
+
+                expected_facts = [(101, 20.0), (101, 10.0)]
+                expected_sub = [(101, 1), (101, 1), (101, 2)]
+                if extracted is not None:
+                    expected_facts.append((201, 10.0))
+                    expected_sub.extend([(201, 1), (201, 2)])
+                self.assertEqual(list(zip(df["adsh"], df["value"])), expected_facts)
+                self.assertCountEqual(zip(sub["adsh"], sub["cik"]), expected_sub)
+
     def test_supplemental_rows_keep_submission_schema_and_verified_filer(self):
         with (
             patch.object(pipeline, "read_tickers", return_value=self.tickers),
