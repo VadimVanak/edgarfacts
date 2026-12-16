@@ -1,11 +1,12 @@
 import io
 import unittest
 from unittest.mock import Mock
+from xml.etree import ElementTree
 
 import numpy as np
 import pandas as pd
 
-from edgarfacts.extract.missing_figures import read_missing_figures
+from edgarfacts.extract.missing_figures import get_submission, read_missing_figures
 
 
 US_GAAP_NS = "http://fasb.org/us-gaap/2024"
@@ -59,6 +60,37 @@ def _xbrl_instance(value: str = "123.45") -> bytes:
   <us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax contextRef="c1" unitRef="u1">{value}</us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax>
 </xbrl>
 """.encode()
+
+
+class GetSubmissionTests(unittest.TestCase):
+    def test_only_company_wide_figures_are_returned(self):
+        root = ElementTree.fromstring(f"""
+        <xbrl xmlns="http://www.xbrl.org/2003/instance" xmlns:us-gaap="{US_GAAP_NS}"
+              xmlns:xbrldi="http://xbrl.org/2006/xbrldi">
+          <context id="total">
+            <entity><identifier>0000004904</identifier></entity>
+            <period><instant>2024-03-31</instant></period>
+          </context>
+          <context id="division">
+            <entity>
+              <identifier>0000004904</identifier>
+              <segment><xbrldi:explicitMember dimension="ProductAxis">Utilities</xbrldi:explicitMember></segment>
+            </entity>
+            <period><instant>2024-03-31</instant></period>
+          </context>
+          <unit id="usd"><measure>USD</measure></unit>
+          <us-gaap:Assets contextRef="total" unitRef="usd">100</us-gaap:Assets>
+          <us-gaap:Assets contextRef="division" unitRef="usd">40</us-gaap:Assets>
+        </xbrl>
+        """)
+
+        figures = get_submission(root, 4904, [US_GAAP_NS])
+        self.assertEqual(figures["value"].tolist(), ["100"])
+
+    def test_segment_only_filing_returns_no_figures(self):
+        root = ElementTree.fromstring(_xbrl_instance().replace(b"</entity>", b"<segment/></entity>"))
+        figures = get_submission(root, 1, [US_GAAP_NS])
+        self.assertTrue(figures.empty)
 
 
 class ReadMissingFiguresTests(unittest.TestCase):
