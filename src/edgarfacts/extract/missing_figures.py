@@ -84,12 +84,14 @@ def get_context(root: ElementTree.Element, cik: int) -> pd.DataFrame:
     cnt_list = []
 
     for c in context:
+        entity = c.find("xbrl:entity", namespaces=xbrl_ns)
+        if entity.find("xbrl:segment", namespaces=xbrl_ns) is not None:
+            continue
+        entity_id = int(entity.find("xbrl:identifier", namespaces=xbrl_ns).text)
+        if entity_id != cik:
+            continue
+
         cnt = c.attrib["id"]
-        entity_id = int(
-            c.find("xbrl:entity", namespaces=xbrl_ns)
-            .find("xbrl:identifier", namespaces=xbrl_ns)
-            .text
-        )
         try:
             start_date = (
                 c.find("xbrl:period", namespaces=xbrl_ns)
@@ -113,7 +115,7 @@ def get_context(root: ElementTree.Element, cik: int) -> pd.DataFrame:
             {"contextRef": cnt, "entity": entity_id, "start": start_date, "end": end_date}
         )
 
-    return pd.DataFrame(cnt_list).query("entity==@cik")
+    return pd.DataFrame(cnt_list, columns=["contextRef", "entity", "start", "end"])
 
 
 def get_units(root: ElementTree.Element) -> List[str]:
@@ -159,7 +161,7 @@ def get_submission(root: ElementTree.Element, cik: int, ns_list: List[str]) -> p
     if "unitRef" in df.columns:
         df = df[df["unitRef"].isin(get_units(root))]
 
-    return df.merge(get_context(root, cik))[["tag", "start", "end", "value"]].copy()
+    return df.merge(get_context(root, cik), on="contextRef")[["tag", "start", "end", "value"]].copy()
 
 
 def read_missing_figures(
