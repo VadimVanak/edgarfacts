@@ -52,6 +52,21 @@ class FormulaArcsTests(unittest.TestCase):
         )
         self.assertEqual(result.loc[~result["is_computed"], "value"].tolist(), [0])
 
+    def test_finish_each_sequence_before_starting_the_next(self):
+        arcs = rules(
+            (2023, 2023, "Total-A", "Total", "[]"),
+            (2023, 2023, "Total-2*Mid", "Total", "[]"),
+            (2023, 2023, "Late-Low", "Late", "[]"),
+            (2023, 2023, "Low-Total", "Low", "[]"),
+            (2023, 2023, "Mid-A", "Mid", "[]"),
+        ).assign(sequence=["2", "10", "10", "2", "10"])
+        sub = pd.DataFrame({"adsh": [1], "version": [2023]})
+        result = apply_formula_arcs(figures((1, "A", 1, 2, 5)), sub, arcs)
+        # Total needs a second high pass. Low must never unlock Late afterward.
+        self.assertEqual(
+            result.set_index("tag")["value"].to_dict(), {"Mid": 5, "Total": 10, "Low": 10}
+        )
+
     def test_progress_and_batch_equivalence(self):
         arcs = rules((2023, 2023, "Total-A", "Total", "[]"))
         sub = pd.DataFrame({"adsh": range(25), "version": 2023})

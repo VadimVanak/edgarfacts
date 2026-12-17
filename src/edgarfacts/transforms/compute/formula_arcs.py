@@ -56,9 +56,12 @@ def _paths(text: str, target: str, coefficients: dict[str, int]):
 
 
 def _parse_rules(arcs_df: pd.DataFrame):
-    for first, last, formula, target, text in arcs_df[_ARC_COLUMNS].itertuples(
-        index=False, name=None
-    ):
+    # Custom rule tables predating sequence form a single group.
+    sequence = pd.to_numeric(arcs_df.get("sequence", pd.Series(1, index=arcs_df.index)))
+    if sequence.isna().any() or (sequence % 1 != 0).any():
+        raise ValueError("Formula arc sequence must contain integers.")
+    rows = arcs_df[_ARC_COLUMNS].assign(sequence=sequence)
+    for first, last, formula, target, text, level in rows.itertuples(index=False, name=None):
         if pd.isna(text) or not text.strip():
             continue
         coefficients = _coefficients(formula)
@@ -68,12 +71,12 @@ def _parse_rules(arcs_df: pd.DataFrame):
         target_weight = coefficients.pop(target)
         if paths and coefficients:
             weights = np.array([-weight / target_weight for weight in coefficients.values()])
-            yield first, last, target, list(coefficients), weights, paths
+            yield first, last, target, list(coefficients), weights, paths, level
 
 
 def _rule_tags(rules):
     return list(
-        dict.fromkeys(tag for _, _, target, sources, _, _ in rules for tag in [target, *sources])
+        dict.fromkeys(tag for _, _, target, sources, _, _, _ in rules for tag in [target, *sources])
     )
 
 
@@ -85,25 +88,20 @@ def _compile_rules(rules):
     def indices(names):
         return [positions[name] for name in names]
 
-    compiled = [
-        (
-            positions[target],
-            indices(sources),
-            weights,
-            [(indices(required), indices(missing)) for required, missing in paths],
+    by_sequence = {}
+    for _, _, target, sources, weights, paths, level in rules:
+        by_sequence.setdefault(level, []).append(
+            (
+                positions[target],
+                indices(sources),
+                weights,
+                [(indices(required), indices(missing)) for required, missing in paths],
+            )
         )
-        for _, _, target, sources, weights, paths in rules
-    ]
-    return tags, compiled
+    return tags, [by_sequence[level] for level in sorted(by_sequence, reverse=True)]
 
 
-def _compute_batch(batch: pd.DataFrame, tags, compiled) -> pd.DataFrame:
-    # Each row represents one filing and one exact interval, including instants.
-    wide = batch.set_index(_KEY[1:], append=True)["value"].unstack("tag")
-    values = wide.reindex(columns=tags).to_numpy(dtype=np.float64, copy=True, na_value=np.nan)
-    present = ~np.isnan(values)
-    originally_missing = ~present
-
+def _apply_sequence(values, present, compiled):
     # Later rules can unlock earlier ones. Each successful pass fills at least one cell.
     while True:
         changed = False
@@ -128,6 +126,18 @@ def _compute_batch(batch: pd.DataFrame, tags, compiled) -> pd.DataFrame:
             changed |= bool(finite.any())
         if not changed:
             break
+
+
+def _compute_batch(batch: pd.DataFrame, tags, compiled) -> pd.DataFrame:
+    # Each row represents one filing and one exact interval, including instants.
+    wide = batch.set_index(_KEY[1:], append=True)["value"].unstack("tag")
+    values = wide.reindex(columns=tags).to_numpy(dtype=np.float64, copy=True, na_value=np.nan)
+    present = ~np.isnan(values)
+    originally_missing = ~present
+
+    # Finish each sequence before exposing its results to lower sequences.
+    for rules in compiled:
+        _apply_sequence(values, present, rules)
 
     rows, columns = np.nonzero(originally_missing & present)
     updates = wide.index.take(rows).to_frame(index=False)
