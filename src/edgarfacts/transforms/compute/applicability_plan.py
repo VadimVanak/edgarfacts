@@ -35,6 +35,7 @@ class ApplicabilityPlan:
     feature_count: int
     uses_sic: bool
     stages: tuple[tuple[_Rule, ...], ...]
+    uses_arc_value: bool = False
 
 
 def load_applicability_json(filename: str | Path) -> ApplicabilityPlan:
@@ -46,6 +47,8 @@ def load_applicability_json(filename: str | Path) -> ApplicabilityPlan:
     if len(positions) != len(features):
         raise ValueError("Duplicate feature tags.")
     uses_sic = data["uses_sic"]
+    uses_arc_value = data.get("uses_arc_value", False)
+    expected_count = len(features) + int(uses_arc_value) + int(uses_sic)
     stages = defaultdict(list)
     models = {}
     for entry in sorted(data["rules"], key=lambda r: (r["stage"], r["order"])):
@@ -69,13 +72,14 @@ def load_applicability_json(filename: str | Path) -> ApplicabilityPlan:
                 raise ValueError(f"Missing model for {target!r}.")
             if text not in models:
                 model = Booster(model_str=text)
-                if model.num_feature() != len(features) + int(uses_sic):
+                if model.num_feature() != expected_count:
                     raise ValueError(f"Feature count mismatch for {target!r}.")
                 models[text] = model
             model = models[text]
         stages[entry["stage"]].append(_Rule(start, end, target_index, sources, weights, model))
     return ApplicabilityPlan(
-        tuple(positions), len(features), uses_sic, tuple(map(tuple, stages.values()))
+        tuple(positions), len(features), uses_sic, tuple(map(tuple, stages.values())),
+        uses_arc_value=uses_arc_value,
     )
 
 
@@ -105,6 +109,8 @@ def _execute(plan, values, versions, sic, *, logger, batch_index, batch_count):
                 features = np.isnan(values[rows, :plan.feature_count]).astype(float)
                 if rule.target < plan.feature_count:
                     features[:, rule.target] = 0
+                if plan.uses_arc_value:
+                    features = np.column_stack((features, estimates))
                 if plan.uses_sic:
                     features = np.column_stack((features, sic[rows]))
                 accepted = rule.model.predict(features, num_threads=1) > 0.5

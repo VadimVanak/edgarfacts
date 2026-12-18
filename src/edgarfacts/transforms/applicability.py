@@ -178,7 +178,7 @@ def learn_formula_applicability(
     feature_columns = [tag_index[tag] for tag in feature_tags]
     feature_position = {tag: position for position, tag in enumerate(feature_tags)}
 
-    def make_features(rows, target):
+    def make_features(rows, target, arc_values):
         missing = np.isnan(values[np.ix_(rows, feature_columns)])
         if target in feature_position:
             # Assess applicability under the same target-present assumption
@@ -186,6 +186,7 @@ def learn_formula_applicability(
             missing[:, feature_position[target]] = False
 
         features = pd.DataFrame(missing, columns=feature_names)
+        features["arc_value"] = arc_values
         features["sic"] = sic_values[rows]
         return features
 
@@ -297,8 +298,8 @@ def learn_formula_applicability(
                     verbosity=-1,
                 )
 
-            X_train = make_features(labeled_rows[train], target)
-            X_test = make_features(labeled_rows[~train], target)
+            X_train = make_features(labeled_rows[train], target, estimated[train])
+            X_test = make_features(labeled_rows[~train], target, estimated[~train])
             model.fit(X_train, y_train)
             predicted = np.asarray(model.predict(X_test), dtype=bool)
 
@@ -332,13 +333,14 @@ def learn_formula_applicability(
             fillable = usable & np.isnan(values[in_range, target_column])
             fill_rows = in_range[fillable]
             if fill_rows.size:
+                fill_values = candidate[fillable]
                 applicable = np.asarray(
-                    model.predict(make_features(fill_rows, target)), dtype=bool
+                    model.predict(make_features(fill_rows, target, fill_values)), dtype=bool
                 )
                 pending.append((
                     target_column,
                     fill_rows[applicable],
-                    candidate[fillable][applicable],
+                    fill_values[applicable],
                     diagnostic,
                 ))
 
@@ -423,6 +425,7 @@ def save_applicability_json(
         }
 
         is_dummy = isinstance(model, DummyClassifier)
+        uses_arc_value = False
         uses_sic = False
         if is_dummy:
             if model.classes_.tolist() != [True]:
@@ -433,7 +436,8 @@ def save_applicability_json(
             booster = model.booster_
             feature_names = booster.feature_name()
             uses_sic = bool(feature_names and feature_names[-1] == "sic")
-            expected_count = len(feature_tags) + int(uses_sic)
+            uses_arc_value = feature_names[len(feature_tags):len(feature_tags) + 1] == ["arc_value"]
+            expected_count = len(feature_tags) + int(uses_arc_value) + int(uses_sic)
 
             if len(feature_names) != expected_count:
                 raise ValueError(f"Feature count does not match model for {target!r}.")
@@ -456,6 +460,7 @@ def save_applicability_json(
             "model": model,
             "is_dummy": is_dummy,
             "feature_tags": feature_tags,
+            "uses_arc_value": uses_arc_value,
             "uses_sic": uses_sic,
             "dependencies": dependencies,
         })
@@ -510,12 +515,12 @@ def save_applicability_json(
 
         model_text = None
         if not rule["is_dummy"]:
-            layout = (rule["feature_tags"], rule["uses_sic"])
+            layout = (rule["feature_tags"], rule["uses_arc_value"], rule["uses_sic"])
             if shared_layout is None:
                 shared_layout = layout
             elif layout != shared_layout:
                 raise ValueError(
-                    "Exported LightGBM models have different feature orders or SIC layouts."
+                    "Exported LightGBM models have different feature layouts."
                 )
 
             model_text = rule["model"].booster_.model_to_string()
@@ -532,9 +537,10 @@ def save_applicability_json(
                 "is_dummy": rule["is_dummy"],
             })
 
-    feature_tags, uses_sic = shared_layout if shared_layout is not None else ((), False)
+    feature_tags, uses_arc_value, uses_sic = shared_layout or ((), False, False)
     payload = {
         "feature_tags": list(feature_tags),
+        "uses_arc_value": uses_arc_value,
         "uses_sic": uses_sic,
         "rules": entries,
     }
