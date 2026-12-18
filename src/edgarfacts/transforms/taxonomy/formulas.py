@@ -15,36 +15,35 @@ from .reader import read_taxonomy_arcs_many
 def _statement_definitions() -> dict[str, str]:
     statements = {}
 
-    statements["IS"] = """Revenues
-CostOfRevenue
-- CostOfGoodsAndServicesSold
-GrossProfit
-OperatingExpenses
-- ResearchAndDevelopmentExpense
-- DepreciationAndAmortization
-- AmortizationOfIntangibleAssets
-- SellingGeneralAndAdministrativeExpense
-  - GeneralAndAdministrativeExpense
-  - SellingAndMarketingExpense
-- ProvisionForDoubtfulAccounts
-OperatingIncomeLoss
-NonoperatingIncomeExpense
-- OtherNonoperatingIncomeExpense
-InterestAndDebtExpense
-- InterestExpense
-- InterestExpenseNonoperating
-- GainsLossesOnExtinguishmentOfDebt
-IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments
-IncomeLossFromEquityMethodInvestments
-IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest
-IncomeTaxExpenseBenefit
-IncomeLossFromContinuingOperationsIncludingPortionAttributableToNoncontrollingInterest
-IncomeLossFromDiscontinuedOperationsNetOfTax
-ProfitLoss
-NetIncomeLossAttributableToNoncontrollingInterest
-NetIncomeLoss
-PreferredStockDividendsAndOtherAdjustments
-NetIncomeLossAvailableToCommonStockholdersBasic"""
+    statements["IS"] = """NetIncomeLossAvailableToCommonStockholdersBasic
+- NetIncomeLoss
+  - ProfitLoss
+    - IncomeLossFromContinuingOperationsIncludingPortionAttributableToNoncontrollingInterest
+      - IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest
+        - IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments
+          - OperatingIncomeLoss
+            - GrossProfit
+              - Revenues
+              - CostOfRevenue            
+            - OperatingExpenses
+              - ResearchAndDevelopmentExpense
+              - DepreciationAndAmortization
+              - AmortizationOfIntangibleAssets
+              - SellingGeneralAndAdministrativeExpense
+                - GeneralAndAdministrativeExpense
+                - SellingAndMarketingExpense
+              - ProvisionForDoubtfulAccounts
+          - NonoperatingIncomeExpense
+            - OtherNonoperatingIncomeExpense
+          - InterestAndDebtExpense
+            - InterestExpense
+            - InterestExpenseNonoperating
+            - GainsLossesOnExtinguishmentOfDebt
+        - IncomeLossFromEquityMethodInvestments 
+      - IncomeTaxExpenseBenefit
+    - IncomeLossFromDiscontinuedOperationsNetOfTax
+  - NetIncomeLossAttributableToNoncontrollingInterest
+- PreferredStockDividendsAndOtherAdjustments"""
 
     statements["BS"] = """Assets
 - AssetsCurrent
