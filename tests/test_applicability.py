@@ -10,7 +10,7 @@ from edgarfacts import learn_formula_applicability, save_applicability_json
 
 
 class TestApplicability(TestCase):
-    def learn(self, mixed=False, **kwargs):
+    def learn(self, mixed=False, rule_count=1, **kwargs):
         sub = pd.DataFrame({
             "adsh": range(102),
             "version": [2022] * 101 + [2023],
@@ -22,7 +22,7 @@ class TestApplicability(TestCase):
             columns=["adsh", "tag", "reported_figure"],
         )
         formulas = pd.DataFrame(
-            [(2022, 2022, "Total-2*Source", "Total")],
+            [(2022, 2022 + i, "Total-2*Source", "Total") for i in range(rule_count)],
             columns=["version_from", "version_to", "formula", "selected_tag"],
         )
         return learn_formula_applicability(
@@ -61,3 +61,12 @@ class TestApplicability(TestCase):
         diagnostics, _, mask = self.learn(min_true=101)
         self.assertFalse(mask.to_numpy().any())
         self.assertEqual(self.export(diagnostics, 0)["rules"], [])
+
+    def test_progress_every_100_arcs_including_rejections(self):
+        with self.assertLogs("edgarfacts", level="INFO") as logs:
+            diagnostics, _, _ = self.learn(rule_count=201, min_true=101)
+        self.assertEqual(len(diagnostics), 201)
+        self.assertEqual(
+            [record.getMessage() for record in logs.records],
+            ["Processed 100 of 201 arcs", "Processed 200 of 201 arcs"],
+        )

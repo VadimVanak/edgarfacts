@@ -11,6 +11,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from ..logging_utils import get_logger
+
+logger = get_logger()
+
 
 def learn_formula_applicability(
     formula_ranges: dict[str, int],
@@ -41,7 +45,6 @@ def learn_formula_applicability(
     from lightgbm import LGBMClassifier
     from sklearn.dummy import DummyClassifier
     from sklearn.model_selection import train_test_split
-    from tqdm.auto import tqdm
 
     tag_depths = formula_ranges
     feature_tags = tuple(dict.fromkeys(relevant_tags))
@@ -211,135 +214,142 @@ def learn_formula_applicability(
         for _, depth, direction in stages
     )
 
-    with tqdm(total=total_checks, desc="Learning and applying arcs", unit="arc") as bar:
-        for pass_name, depth, direction in stages:
-            pending = []
+    processed = 0
 
-            for start, end, formula, target, sources, weights in rules_by_stage[
-                depth, direction
-            ]:
-                bar.update()
-                target_column = tag_index[target]
-                source_columns = [tag_index[tag] for tag in sources]
-                in_range = np.flatnonzero((versions >= start) & (versions <= end))
+    def track_progress(rules):
+        nonlocal processed
+        for rule in rules:
+            yield rule
+            # Count completed checks even when a rule was rejected early.
+            processed += 1
+            if processed % 100 == 0:
+                logger.info("Processed %d of %d arcs", processed, total_checks)
 
-                source_values = values[np.ix_(in_range, source_columns)]
-                source_missing = np.isnan(source_values)
-                candidate = np.where(source_missing, 0.0, source_values) @ weights
-                usable = (~source_missing).any(axis=1) & np.isfinite(candidate)
+    for pass_name, depth, direction in stages:
+        pending = []
+        rules = rules_by_stage[depth, direction]
+        for start, end, formula, target, sources, weights in track_progress(rules):
+            target_column = tag_index[target]
+            source_columns = [tag_index[tag] for tag in sources]
+            in_range = np.flatnonzero((versions >= start) & (versions <= end))
 
-                # Only original target figures supply ground-truth labels.
-                evaluated = usable & originally_reported[in_range, target_column]
-                labeled_rows = in_range[evaluated]
-                actual = values[labeled_rows, target_column]
-                estimated = candidate[evaluated]
-                scale = np.maximum(np.abs(actual), np.abs(estimated))
-                holds = np.abs(actual - estimated) <= atol + rtol * scale
+            source_values = values[np.ix_(in_range, source_columns)]
+            source_missing = np.isnan(source_values)
+            candidate = np.where(source_missing, 0.0, source_values) @ weights
+            usable = (~source_missing).any(axis=1) & np.isfinite(candidate)
 
-                train = is_train[labeled_rows]
-                y_train = holds[train]
-                y_test = holds[~train]
-                n_true = int(y_train.sum())
-                n_test_true = int(y_test.sum())
-                n_test_false = len(y_test) - n_test_true
+            # Only original target figures supply ground-truth labels.
+            evaluated = usable & originally_reported[in_range, target_column]
+            labeled_rows = in_range[evaluated]
+            actual = values[labeled_rows, target_column]
+            estimated = candidate[evaluated]
+            scale = np.maximum(np.abs(actual), np.abs(estimated))
+            holds = np.abs(actual - estimated) <= atol + rtol * scale
 
-                diagnostic = {
-                    "pass": pass_name,
-                    "direction": direction,
-                    "depth": depth,
-                    "version_from": start,
-                    "version_to": end,
-                    "formula": formula,
-                    "selected_tag": target,
-                    "model": None,
-                    "feature_tags": feature_tags,
-                    "uses_sic": False,
-                    "n_train": len(y_train),
-                    "n_true": n_true,
-                    "n_test": len(y_test),
-                    "n_test_true": n_test_true,
-                    "n_test_false": n_test_false,
-                    "accepted": False,
-                    "n_filled": 0,
-                }
-                diagnostics.append(diagnostic)
+            train = is_train[labeled_rows]
+            y_train = holds[train]
+            y_test = holds[~train]
+            n_true = int(y_train.sum())
+            n_test_true = int(y_test.sum())
+            n_test_false = len(y_test) - n_test_true
 
-                if n_true < min_true:
-                    diagnostic["status"] = "insufficient_training_positives"
-                    continue
-                if not len(y_test):
-                    diagnostic["status"] = "no_test_filings"
-                    continue
+            diagnostic = {
+                "pass": pass_name,
+                "direction": direction,
+                "depth": depth,
+                "version_from": start,
+                "version_to": end,
+                "formula": formula,
+                "selected_tag": target,
+                "model": None,
+                "feature_tags": feature_tags,
+                "uses_sic": False,
+                "n_train": len(y_train),
+                "n_true": n_true,
+                "n_test": len(y_test),
+                "n_test_true": n_test_true,
+                "n_test_false": n_test_false,
+                "accepted": False,
+                "n_filled": 0,
+            }
+            diagnostics.append(diagnostic)
 
-                if y_train.all():
-                    model = DummyClassifier(strategy="constant", constant=True)
-                else:
-                    model = LGBMClassifier(
-                        objective="binary",
-                        n_estimators=n_estimators,
-                        learning_rate=learning_rate,
-                        max_depth=max_depth,
-                        num_leaves=min(31, 2**max_depth) if max_depth > 0 else 31,
-                        min_child_samples=min_child_samples,
-                        class_weight={False: false_positive_weight, True: 1.0},
-                        random_state=random_state,
-                        n_jobs=n_jobs,
-                        verbosity=-1,
-                    )
+            if n_true < min_true:
+                diagnostic["status"] = "insufficient_training_positives"
+                continue
+            if not len(y_test):
+                diagnostic["status"] = "no_test_filings"
+                continue
 
-                X_train = make_features(labeled_rows[train], target)
-                X_test = make_features(labeled_rows[~train], target)
-                model.fit(X_train, y_train)
-                predicted = np.asarray(model.predict(X_test), dtype=bool)
-
-                tp = int(np.count_nonzero(predicted & y_test))
-                fp = int(np.count_nonzero(predicted & ~y_test))
-                fn = n_test_true - tp
-                accuracy = float(np.mean(predicted == y_test))
-                precision = tp / (tp + fp) if tp + fp else np.nan
-                accepted = bool(
-                    accuracy >= min_test_accuracy
-                    and np.isfinite(precision)
-                    and precision >= min_precision
+            if y_train.all():
+                model = DummyClassifier(strategy="constant", constant=True)
+            else:
+                model = LGBMClassifier(
+                    objective="binary",
+                    n_estimators=n_estimators,
+                    learning_rate=learning_rate,
+                    max_depth=max_depth,
+                    num_leaves=min(31, 2**max_depth) if max_depth > 0 else 31,
+                    min_child_samples=min_child_samples,
+                    class_weight={False: false_positive_weight, True: 1.0},
+                    random_state=random_state,
+                    n_jobs=n_jobs,
+                    verbosity=-1,
                 )
 
-                diagnostic.update(
-                    model=model,
-                    uses_sic=isinstance(model, LGBMClassifier),
-                    n_test_false_positive=fp,
-                    n_test_false_negative=fn,
-                    test_accuracy=accuracy,
-                    precision=precision,
-                    false_positive_rate=fp / n_test_false if n_test_false else np.nan,
-                    false_negative_rate=fn / n_test_true if n_test_true else np.nan,
-                    accepted=accepted,
-                    status="accepted" if accepted else "below_threshold",
+            X_train = make_features(labeled_rows[train], target)
+            X_test = make_features(labeled_rows[~train], target)
+            model.fit(X_train, y_train)
+            predicted = np.asarray(model.predict(X_test), dtype=bool)
+
+            tp = int(np.count_nonzero(predicted & y_test))
+            fp = int(np.count_nonzero(predicted & ~y_test))
+            fn = n_test_true - tp
+            accuracy = float(np.mean(predicted == y_test))
+            precision = tp / (tp + fp) if tp + fp else np.nan
+            accepted = bool(
+                accuracy >= min_test_accuracy
+                and np.isfinite(precision)
+                and precision >= min_precision
+            )
+
+            diagnostic.update(
+                model=model,
+                uses_sic=isinstance(model, LGBMClassifier),
+                n_test_false_positive=fp,
+                n_test_false_negative=fn,
+                test_accuracy=accuracy,
+                precision=precision,
+                false_positive_rate=fp / n_test_false if n_test_false else np.nan,
+                false_negative_rate=fn / n_test_true if n_test_true else np.nan,
+                accepted=accepted,
+                status="accepted" if accepted else "below_threshold",
+            )
+
+            if not accepted:
+                continue
+
+            fillable = usable & np.isnan(values[in_range, target_column])
+            fill_rows = in_range[fillable]
+            if fill_rows.size:
+                applicable = np.asarray(
+                    model.predict(make_features(fill_rows, target)), dtype=bool
                 )
+                pending.append((
+                    target_column,
+                    fill_rows[applicable],
+                    candidate[fillable][applicable],
+                    diagnostic,
+                ))
 
-                if not accepted:
-                    continue
-
-                fillable = usable & np.isnan(values[in_range, target_column])
-                fill_rows = in_range[fillable]
-                if fill_rows.size:
-                    applicable = np.asarray(
-                        model.predict(make_features(fill_rows, target)), dtype=bool
-                    )
-                    pending.append((
-                        target_column,
-                        fill_rows[applicable],
-                        candidate[fillable][applicable],
-                        diagnostic,
-                    ))
-
-            # Every model in this stage reads the same figures. The first
-            # accepted rule proposing a value for a cell wins.
-            for target_column, rows, estimates, diagnostic in pending:
-                still_missing = np.isnan(values[rows, target_column])
-                filled_rows = rows[still_missing]
-                values[filled_rows, target_column] = estimates[still_missing]
-                computed[filled_rows, target_column] = True
-                diagnostic["n_filled"] = int(still_missing.sum())
+        # Every model in this stage reads the same figures. The first
+        # accepted rule proposing a value for a cell wins.
+        for target_column, rows, estimates, diagnostic in pending:
+            still_missing = np.isnan(values[rows, target_column])
+            filled_rows = rows[still_missing]
+            values[filled_rows, target_column] = estimates[still_missing]
+            computed[filled_rows, target_column] = True
+            diagnostic["n_filled"] = int(still_missing.sum())
 
     applicability = pd.DataFrame.from_records(
         diagnostics, columns=diagnostic_columns
