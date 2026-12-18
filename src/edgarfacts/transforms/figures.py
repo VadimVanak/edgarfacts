@@ -48,6 +48,7 @@ from .periods import infer_reporting_windows, compute_period_values, compute_ins
 
 from edgarfacts.transforms.taxonomy.reader import read_taxonomy_arcs_many
 from edgarfacts.transforms.compute.arcs_apply import apply_arcs_by_version
+from edgarfacts.transforms.compute.applicability_plan import ApplicabilityPlan, apply_applicability_plan
 from edgarfacts.transforms.compute.formula_arcs import apply_formula_arcs, read_builtin_arcs
 
 import gc
@@ -284,8 +285,10 @@ def build_base_figures_v2(
     sub_df: pd.DataFrame,
     outlier_df: pd.DataFrame,
     relevant_tags: Optional[Union[list[str], np.ndarray, pd.Series]] = None,
-    arcs_df: Optional[Union[pd.DataFrame, str]] = None,
+    applicability_plan: Optional[ApplicabilityPlan] = None,
     shares_outstanding_tag: str = "EntityCommonStockSharesOutstanding",
+    *,
+    arcs_df: Optional[Union[pd.DataFrame, str]] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
     Build figures and enriched submissions using supplied outlier corrections.
@@ -294,9 +297,10 @@ def build_base_figures_v2(
     (adsh, tag, start, end). A matching true_value replaces the fact value,
     or removes the fact if missing. Unmatched facts retain their values.
 
-    Optionally restrict corrected facts to relevant_tags. Pass a formula table
-    or "built-in" as arcs_df to compute and return its selected tags. None
-    skips formula arcs. Return adsh, tag, start, end, value and is_computed
+    Pass a plan from load_applicability_json to fill missing figures before
+    filtering to relevant_tags. None skips formulas. The legacy arcs_df keyword
+    still accepts a formula table or "built-in" with its original filtering.
+    Return adsh, tag, start, end, value and is_computed
     (True for YTD differences and formula results), plus the contributing
     submissions with a start one day after the ticker's prior adjusted period.
 
@@ -307,6 +311,11 @@ def build_base_figures_v2(
     _ensure_sub_schema(sub_df)
     if "ticker" not in sub_df:
         raise ValueError("sub_df missing required columns: ['ticker']")
+    if applicability_plan is not None:
+        if arcs_df is not None:
+            raise ValueError("Supply only one of applicability_plan and arcs_df.")
+        if not isinstance(applicability_plan, ApplicabilityPlan):
+            raise TypeError("Expected a plan from load_applicability_json.")
     if isinstance(arcs_df, str):
         if arcs_df != "built-in":
             raise ValueError("The only supported arcs_df string is 'built-in'.")
@@ -349,7 +358,7 @@ def build_base_figures_v2(
         del corrections, positions, matched
     logger.info("Corrections applied")    
 
-    if relevant_tags is not None:
+    if relevant_tags is not None and applicability_plan is None:
         facts = facts.loc[facts["tag"].isin(relevant_tags)]
     facts = facts[keys + ["value"]].dropna(subset=["value"])
 
@@ -393,12 +402,19 @@ def build_base_figures_v2(
     rows = pd.concat([reported, computed], ignore_index=True)
     del reported, computed
     columns = keys + ["value", "is_computed"]
-    if arcs_df is not None:
+    use_arcs = applicability_plan is not None or arcs_df is not None
+    if use_arcs:
         # Keep each filing's sources together until its formulas have run.
         rows = rows[columns].drop_duplicates(keys)
-        rows = apply_formula_arcs(rows, sub_df, arcs_df, logger=logger)
+        if applicability_plan is not None:
+            rows = apply_applicability_plan(rows, sub_df, applicability_plan)
+            if relevant_tags is not None:
+                rows = rows.loc[rows["tag"].isin(relevant_tags)]
+                shares = shares.loc[shares["tag"].isin(relevant_tags)]
+        else:
+            rows = apply_formula_arcs(rows, sub_df, arcs_df, logger=logger)
         rows = rows.merge(filings.drop_duplicates(), on="adsh")
-    selected = _best_filings(rows, prefer_reported=arcs_df is not None)
+    selected = _best_filings(rows, prefer_reported=use_arcs)
     # Leave formula inputs unchanged, then replace window-based share counts.
     other_tags = ~selected["tag"].isin([shares_outstanding_tag])
     figures = selected.loc[other_tags, columns].reset_index(drop=True)

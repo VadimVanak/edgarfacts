@@ -23,6 +23,7 @@ from .extract.pipeline import extract_submissions_and_facts
 from .validation.checks import check_submissions_and_facts, check_build_base_figures_selected_results, check_pivot_figures
 
 # Public transformations
+from .transforms.compute.applicability_plan import load_applicability_json
 from .transforms.applicability import learn_formula_applicability, save_applicability_json
 from .transforms.figures import build_base_figures, build_base_figures_v2
 
@@ -32,6 +33,7 @@ from .transforms.taxonomy.formulas import build_statement_formulas
 from .transforms.pivotize import transform_and_pivot_figures
 
 __all__ = [
+    "load_applicability_json",
     "learn_formula_applicability",
     "save_applicability_json",
     "build_statement_formulas",

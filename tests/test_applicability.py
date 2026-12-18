@@ -6,7 +6,7 @@ from unittest import TestCase
 import pandas as pd
 from lightgbm import Booster
 
-from edgarfacts import learn_formula_applicability, save_applicability_json
+from edgarfacts import learn_formula_applicability, load_applicability_json, save_applicability_json
 
 
 class TestApplicability(TestCase):
@@ -70,3 +70,20 @@ class TestApplicability(TestCase):
             [record.getMessage() for record in logs.records],
             ["Processed 100 of 201 arcs", "Processed 200 of 201 arcs"],
         )
+
+    def test_exported_classifier_round_trip(self):
+        from edgarfacts.transforms.compute.applicability_plan import apply_applicability_plan
+
+        diagnostics, _, _ = self.learn(mixed=True, min_child_samples=2)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "rules.json"
+            save_applicability_json(diagnostics, ["Total"], path)
+            plan = load_applicability_json(path)
+        facts = pd.DataFrame(dict(adsh=[1, 2, 3], start=1, end=1, tag="Source",
+                                  value=5.0, is_computed=False))
+        sub = pd.DataFrame(dict(adsh=[3, 2, 1], version=[2023, 2022, 2022],
+                                sic=[1000, 2000, 1000]))
+        result = apply_applicability_plan(facts, sub, plan)
+        filled = result[result.is_computed]
+        self.assertEqual(filled.adsh.tolist(), [1])
+        self.assertEqual(filled.value.tolist(), [10.0])

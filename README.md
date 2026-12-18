@@ -153,3 +153,20 @@ This project is not affiliated with or endorsed by the U.S. Securities and Excha
 Users are responsible for complying with SEC fair-access policies, including proper User-Agent identification and rate limits.
 
 ```
+
+### Apply saved formula rules
+
+Load a trusted JSON export from `save_applicability_json` once and reuse the plan across calls.
+
+```python
+from edgarfacts import build_base_figures_v2, get_logger, load_applicability_json
+
+plan = load_applicability_json("rules.json")
+figures, submissions = build_base_figures_v2(
+    get_logger(), facts_df, sub_df, outlier_df,
+    relevant_tags=["GrossProfit", "Revenues"],
+    applicability_plan=plan,
+)
+```
+
+Include the taxonomy `version` in `sub_df` and supply `sic` when available. Missing SIC stays missing. Each filing and date interval runs independently. The plan can use inputs outside `relevant_tags` and filters the output after completing all stages. Omit `relevant_tags` to retain all tags. Pass `applicability_plan=None` to skip formula computation.

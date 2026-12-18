@@ -320,3 +320,64 @@ class FormulaFiguresTests(unittest.TestCase):
             build(sub, rows, arcs_df="other")
         with self.assertRaisesRegex(TypeError, "arcs_df"):
             build(sub, rows, arcs_df=True)
+
+
+class ApplicabilityPlanTests(unittest.TestCase):
+    def load(self, rules, features=(), sic=False):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from edgarfacts import load_applicability_json
+
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "plan.json"
+            path.write_text(json.dumps(dict(feature_tags=features, uses_sic=sic, rules=rules)))
+            return load_applicability_json(path)
+
+    def rule(self, stage, order, formula, target, start=2023, end=2023):
+        return dict(stage=stage, order=order, version_from=start, version_to=end,
+                    formula=formula, selected_tag=target, is_dummy=True, model_text=None)
+
+    def test_priority_snapshot_and_interval_isolation(self):
+        plan = self.load([
+            self.rule(8, 1, "Result-Mid-Missing", "Result"),
+            self.rule(3, 5, "Mid-B", "Mid"),
+            self.rule(3, 2, "2*Mid-A-A", "Mid"),
+            self.rule(3, 3, "Early-Mid", "Early"),
+            self.rule(3, 2, "Mid-B", "Mid", 2025, 2026),
+        ])
+        sub = submissions((9, "A", "2022-12-31", Q1), (1, "A", Q1, Q1), (2, "A", Q2, Q2)).assign(version=2023)
+        rows = [(2, "A", Q2, Q2, 0), (2, "B", Q2, Q2, 7),
+                (2, "B", Q2_START, Q2, 9), (1, "Result", Q1, Q1, 42)]
+        for _ in range(2):
+            figures, _ = build(sub, rows, relevant_tags=["Result", "Early"], applicability_plan=plan)
+            self.assertEqual(figures["tag"].tolist(), ["Result"] * 3)
+            self.assertEqual(figures.set_index("start")["value"].to_dict(), {
+                pd.Timestamp(Q2): 0, pd.Timestamp(Q2_START): 9, pd.Timestamp(Q1): 42,
+            })
+            self.assertEqual(figures["is_computed"].sum(), 2)
+
+    def test_invalid_target(self):
+        with self.assertRaisesRegex(ValueError, "coefficient"):
+            self.load([self.rule(1, 1, "A-A+B", "A")])
+
+    def test_feature_layout_and_strict_threshold(self):
+        from unittest.mock import patch
+
+        rule = self.rule(1, 1, "Total-A", "Total")
+        rule.update(is_dummy=False, model_text="test")
+        with patch("lightgbm.Booster") as booster:
+            model = booster.return_value
+            model.num_feature.return_value = 4
+            with self.assertRaisesRegex(ValueError, "Feature count"):
+                self.load([rule], ["A"])
+            plan = self.load([rule], ["Z", "Total", "A"], True)
+        model.predict.side_effect = lambda x, **kw: np.where(np.isnan(x[:, -1]), .5, .51)
+        sub = submissions((2, "B", Q2, Q2), (1, "A", Q2, Q2), (3, "A", Q1, Q1), (4, "B", Q1, Q1)).assign(
+            version=2023, sic=[None, "1234", None, None]
+        )
+        figures, _ = build(sub, [(1, "A", Q2, Q2, 0), (2, "A", Q2, Q2, 2)],
+                           relevant_tags=["Total"], applicability_plan=plan)
+        self.assertEqual(figures["adsh"].tolist(), [1])
+        np.testing.assert_equal(model.predict.call_args.args[0],
+                                np.array([[1, 0, 0, 1234], [1, 0, 0, np.nan]]))

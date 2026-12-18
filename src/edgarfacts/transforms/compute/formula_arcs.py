@@ -197,6 +197,10 @@ def apply_formula_arcs(
             if completed % interval == 0 or completed == total:
                 logger.info(f"Formula arcs: {completed}/{total} batches complete")
 
+    return _append_updates(output, updates)
+
+
+def _append_updates(output, updates):
     if not updates:
         return output
 
