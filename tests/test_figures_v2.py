@@ -413,3 +413,27 @@ class ApplicabilityPlanTests(unittest.TestCase):
         self.assertEqual(figures["adsh"].tolist(), [1])
         np.testing.assert_equal(model.predict.call_args.args[0],
                                 np.array([[1, 0, 0, 1234], [1, 0, 0, np.nan]]))
+
+    def test_shared_filings_resolve_sic_independently_of_version(self):
+        from unittest.mock import patch
+        from edgarfacts.transforms.compute.applicability_plan import apply_applicability_plan
+
+        rule = self.rule(1, 1, "Total-A", "Total")
+        rule.update(is_dummy=False, model_text="test")
+        with patch("lightgbm.Booster") as booster:
+            model = booster.return_value
+            model.num_feature.return_value = 2
+            model.predict.side_effect = lambda x, **kw: np.ones(len(x))
+            plan = self.load([rule], ["A"], True)
+
+        facts = pd.DataFrame(dict(adsh=[1, 2, 3, 4, 5], start=1, end=1, tag="A",
+                                  value=5.0, is_computed=False))
+        sub = pd.DataFrame({
+            "adsh": [1, 1, 2, 2, 3, 3, 4, 4, 5, 5],
+            "version": [2023] * 9 + [2024],
+            "sic": [1000, 2000, None, 3000, 4000, 4000, None, None, 5000, 5000],
+        })
+        result = apply_applicability_plan(facts, sub, plan)
+        self.assertEqual(result.loc[result.is_computed, "adsh"].tolist(), [1, 2, 3, 4])
+        np.testing.assert_equal(model.predict.call_args.args[0][:, -1],
+                                np.array([np.nan, 3000, 4000, np.nan]))

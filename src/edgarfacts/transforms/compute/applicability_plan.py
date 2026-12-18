@@ -124,7 +124,9 @@ def apply_applicability_plan(rows, sub, plan):
     meta = sub[["adsh", "version"]].astype({"adsh": "int64"})
     if plan.uses_sic:
         meta["sic"] = pd.to_numeric(sub["sic"]) if "sic" in sub else np.nan
-    meta = meta.drop_duplicates().set_index("adsh", verify_integrity=True)
+    # Shared filings can have several companies. Resolve each field independently.
+    grouped = meta.groupby("adsh", sort=False)
+    meta = grouped.first().where(grouped.nunique() == 1)
     facts = rows.loc[rows["tag"].isin(plan.tags)].set_index("adsh")
     updates = []
     ids = facts.index.unique()
