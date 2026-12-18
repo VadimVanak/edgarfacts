@@ -39,6 +39,38 @@ class QuarterlyFiguresTests(unittest.TestCase):
             (4, "B", Q3, "2023-10-15"),
         )
 
+    def test_invalid_fact_dates_are_ignored(self):
+        valid = [(3, "Revenue", Q2_START, Q3, 100), (2, "Revenue", Q2_START, Q2, 40)]
+        expected, expected_sub = build(self.sub, valid)
+        invalid = [
+            (3, SHARES, "6016-06-30", "6016-06-30", 123),
+            (3, "Revenue", "1800-01-01", Q3, 12),
+            (3, "Revenue", Q3_START, "2101-01-01", 13),
+            (3, "Revenue", Q3, Q3_START, 14),
+            (3, "Revenue", None, Q3, 15),
+        ]
+        for as_seconds in (True, False):
+            with self.subTest(as_seconds=as_seconds):
+                facts = pd.DataFrame(invalid + valid, columns=FACT_COLUMNS)
+                if as_seconds:
+                    for col in ("start", "end"):
+                        facts[col] = facts[col].astype("datetime64[s]")
+                else:
+                    facts.loc[1, "start"] = "invalid"
+                original = facts.copy()
+                figures, sub = build_base_figures_v2(
+                    logging.getLogger(__name__), facts, self.sub,
+                    pd.DataFrame(columns=FACT_COLUMNS[:-1] + ["true_value"]),
+                )
+                pd.testing.assert_frame_equal(figures, expected, check_dtype=False, check_categorical=False)
+                pd.testing.assert_frame_equal(sub, expected_sub)
+                pd.testing.assert_frame_equal(facts, original)
+
+    def test_all_invalid_dates_return_empty_results(self):
+        figures, sub = build(self.sub, [(3, SHARES, "6016-06-30", "6016-06-30", 10)])
+        self.assertTrue(figures.empty)
+        self.assertTrue(sub.empty)
+
     def test_exact_windows_per_ticker_and_tag_filter(self):
         rows = [
             (3, "Cash", Q3, Q3, 10),
