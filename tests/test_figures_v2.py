@@ -437,3 +437,18 @@ class ApplicabilityPlanTests(unittest.TestCase):
         self.assertEqual(result.loc[result.is_computed, "adsh"].tolist(), [1, 2, 3, 4])
         np.testing.assert_equal(model.predict.call_args.args[0][:, -1],
                                 np.array([np.nan, 3000, 4000, np.nan]))
+
+    def test_arc_progress_uses_caller_logger(self):
+        plan = self.load([self.rule(i, 1, "Total-A", "Total") for i in range(20)])
+        sub = submissions((1, "A", Q1, Q1), (2, "A", Q2, Q2)).assign(version=2023)
+        rows = [(2, "A", Q2, Q2, 1)]
+        with self.assertLogs(__name__, level="INFO") as logs:
+            build(sub, rows, applicability_plan=plan)
+        messages = [r.getMessage() for r in logs.records if "arc computation" in r.getMessage().lower()]
+        self.assertEqual(messages[0], "Starting arc computation")
+        self.assertEqual(len(messages), 11)
+        self.assertIn("10% complete", messages[1])
+        self.assertIn("100% complete", messages[-1])
+        with self.assertLogs(__name__, level="INFO") as logs:
+            build(sub, rows)
+        self.assertFalse(any("arc computation" in r.getMessage().lower() for r in logs.records))

@@ -423,10 +423,11 @@ def build_base_figures_v2(
     columns = keys + ["value", "is_computed"]
     use_arcs = applicability_plan is not None or arcs_df is not None
     if use_arcs:
+        logger.info("Starting arc computation")
         # Keep each filing's sources together until its formulas have run.
         rows = rows[columns].drop_duplicates(keys)
         if applicability_plan is not None:
-            rows = apply_applicability_plan(rows, sub_df, applicability_plan)
+            rows = apply_applicability_plan(rows, sub_df, applicability_plan, logger=logger)
             if relevant_tags is not None:
                 rows = rows.loc[rows["tag"].isin(relevant_tags)]
                 shares = shares.loc[shares["tag"].isin(relevant_tags)]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -78,9 +79,12 @@ def load_applicability_json(filename: str | Path) -> ApplicabilityPlan:
     )
 
 
-def _execute(plan, values, versions, sic):
+def _execute(plan, values, versions, sic, *, logger, batch_index, batch_count):
     computed = np.zeros(values.shape, dtype=bool)
-    for stage in plan.stages:
+    stage_count = len(plan.stages)
+    total = batch_count * stage_count
+    interval = (total + 9) // 10
+    for stage_number, stage in enumerate(plan.stages, start=1):
         pending = []
         for rule in stage:
             rows = np.flatnonzero(
@@ -112,12 +116,20 @@ def _execute(plan, values, versions, sic):
             available = np.isnan(values[rows, target])
             values[rows[available], target] = estimates[available]
             computed[rows[available], target] = True
+
+        completed = batch_index * stage_count + stage_number
+        if completed % interval == 0 or completed == total:
+            logger.info(
+                f"Arc computation {100 * completed // total}% complete "
+                f"(batch {batch_index + 1}/{batch_count}, stage {stage_number}/{stage_count})"
+            )
     return computed
 
 
-def apply_applicability_plan(rows, sub, plan):
+def apply_applicability_plan(rows, sub, plan, *, logger=logging.getLogger(__name__)):
     """Run independent (filing, start, end) snapshots in bounded batches."""
     if not plan.stages:
+        logger.info('Skipping arc computation because the plan has no rules')
         return rows
     if "version" not in sub:
         raise ValueError("sub_df requires version when applying an applicability plan.")
@@ -130,14 +142,21 @@ def apply_applicability_plan(rows, sub, plan):
     facts = rows.loc[rows["tag"].isin(plan.tags)].set_index("adsh")
     updates = []
     ids = facts.index.unique()
-    for offset in range(0, len(ids), 5000):
+    offsets = range(0, len(ids), 5000)
+    if not offsets:
+        logger.info("Skipping arc computation because no facts match the plan")
+    for batch_index, offset in enumerate(offsets):
         batch = facts.loc[ids[offset:offset + 5000]]
         wide = batch.set_index(["start", "end", "tag"], append=True)["value"].unstack("tag")
         values = wide.reindex(columns=plan.tags).to_numpy(dtype=float, copy=True, na_value=np.nan)
         aligned = meta.reindex(wide.index.get_level_values("adsh"))
         versions = aligned["version"].to_numpy(dtype=float, na_value=np.nan)
         sic = aligned["sic"].to_numpy(dtype=float, na_value=np.nan) if plan.uses_sic else None
-        i, j = np.nonzero(_execute(plan, values, versions, sic))
+        computed = _execute(
+            plan, values, versions, sic,
+            logger=logger, batch_index=batch_index, batch_count=len(offsets),
+        )
+        i, j = np.nonzero(computed)
         if i.size:
             update = wide.index.take(i).to_frame(index=False)
             update["tag"] = np.asarray(plan.tags, dtype=object)[j]
