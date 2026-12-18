@@ -1,0 +1,63 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+
+import pandas as pd
+from lightgbm import Booster
+
+from edgarfacts import learn_formula_applicability, save_applicability_json
+
+
+class TestApplicability(TestCase):
+    def learn(self, mixed=False, **kwargs):
+        sub = pd.DataFrame({
+            "adsh": range(102),
+            "version": [2022] * 101 + [2023],
+            "sic": [1000, 2000] * 51,
+        })
+        facts = pd.DataFrame(
+            [(i, "Source", 5) for i in range(102)]
+            + [(i, "Total", 11 if mixed and i % 2 else 10) for i in range(100)],
+            columns=["adsh", "tag", "reported_figure"],
+        )
+        formulas = pd.DataFrame(
+            [(2022, 2022, "Total-2*Source", "Total")],
+            columns=["version_from", "version_to", "formula", "selected_tag"],
+        )
+        return learn_formula_applicability(
+            {"Total": 1, "Source": 2}, facts, sub, ["Total", "Source"],
+            formulas_df=formulas, **kwargs
+        )
+
+    def export(self, diagnostics, count):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "rules.json"
+            self.assertEqual(save_applicability_json(diagnostics, ["Total"], path), count)
+            return json.loads(path.read_text(encoding="utf-8"))
+
+    def test_constant_rule_fills_only_missing_in_range(self):
+        diagnostics, figures, mask = self.learn()
+        self.assertEqual(diagnostics.loc[0, "n_filled"], 1)
+        self.assertEqual(figures.loc[100, "Total"], 10)
+        self.assertTrue(pd.isna(figures.loc[101, "Total"]))
+        self.assertTrue(mask.loc[100, "Total"])
+        self.assertEqual(mask.to_numpy().sum(), 1)
+        rule = self.export(diagnostics, 1)["rules"][0]
+        self.assertTrue(rule["is_dummy"])
+        self.assertIsNone(rule["model_text"])
+
+    def test_sic_classifier_export(self):
+        diagnostics, figures, mask = self.learn(mixed=True, min_child_samples=2)
+        self.assertEqual(figures.loc[1, "Total"], 11)
+        self.assertTrue(mask.loc[100, "Total"])
+        payload = self.export(diagnostics, 1)
+        self.assertTrue(payload["uses_sic"])
+        self.assertEqual(payload["feature_tags"], ["Total", "Source"])
+        model = Booster(model_str=payload["rules"][0]["model_text"])
+        self.assertEqual(model.feature_name(), ["feature_0", "feature_1", "sic"])
+
+    def test_rejected_rule_is_excluded(self):
+        diagnostics, _, mask = self.learn(min_true=101)
+        self.assertFalse(mask.to_numpy().any())
+        self.assertEqual(self.export(diagnostics, 0)["rules"], [])

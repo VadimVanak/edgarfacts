@@ -1,0 +1,536 @@
+"""Learn formula applicability from filings and export production rules."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import Counter, defaultdict
+from numbers import Integral
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+
+def learn_formula_applicability(
+    formula_ranges: dict[str, int],
+    df: pd.DataFrame,
+    sub: pd.DataFrame,
+    relevant_tags: list[str],
+    *,
+    formulas_df: pd.DataFrame,
+    min_true: int = 10,
+    min_test_accuracy: float = 0.90,
+    min_precision: float = 0.95,
+    false_positive_weight: float = 5.0,
+    test_size: float = 0.25,
+    rtol: float = 1e-5,
+    atol: float = 1e-4,
+    n_estimators: int = 100,
+    learning_rate: float = 0.1,
+    max_depth: int = 3,
+    min_child_samples: int = 20,
+    random_state: int = 0,
+    n_jobs: int = 1,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Return applicability diagnostics, filled figures, and a computed mask.
+
+    Pass the tag-depth mapping as formula_ranges and the versioned formula
+    DataFrame as formulas_df. Both are returned by build_statement_formulas().
+    """
+    from lightgbm import LGBMClassifier
+    from sklearn.dummy import DummyClassifier
+    from sklearn.model_selection import train_test_split
+    from tqdm.auto import tqdm
+
+    tag_depths = formula_ranges
+    feature_tags = tuple(dict.fromkeys(relevant_tags))
+    feature_names = [f"feature_{i}" for i in range(len(feature_tags))]
+
+    if not feature_tags:
+        raise ValueError("relevant_tags must contain at least one tag.")
+    if any(
+        not isinstance(depth, Integral) or depth < 1
+        for depth in tag_depths.values()
+    ):
+        raise ValueError("Tag depths must be positive integers.")
+    if min_true < 1:
+        raise ValueError("min_true must be at least 1.")
+    if not 0 < test_size < 1:
+        raise ValueError("test_size must be between 0 and 1.")
+    if not 0 <= min_test_accuracy <= 1 or not 0 <= min_precision <= 1:
+        raise ValueError("Accuracy and precision thresholds must be between 0 and 1.")
+    if not np.isfinite(false_positive_weight) or false_positive_weight <= 0:
+        raise ValueError("false_positive_weight must be finite and positive.")
+
+    term_pattern = re.compile(r"([+-])(?:(\d+)\*)?([^+\-*\s]+)")
+    range_columns = ["version_from", "version_to", "formula"]
+    has_selected_tag = "selected_tag" in formulas_df
+    rule_columns = range_columns + (["selected_tag"] if has_selected_tag else [])
+
+    rules_by_stage = defaultdict(list)
+    formula_tags = set()
+
+    for row in formulas_df[rule_columns].drop_duplicates().itertuples(
+        index=False, name=None
+    ):
+        start, end, formula = row[:3]
+        if pd.isna(start) or pd.isna(end) or start > end:
+            raise ValueError(f"Invalid version interval for {formula!r}.")
+        if not isinstance(formula, str):
+            raise ValueError(f"Invalid formula: {formula!r}")
+
+        expression = formula if formula.startswith(("+", "-")) else "+" + formula
+        terms = list(term_pattern.finditer(expression))
+        if not terms or "".join(term.group() for term in terms) != expression:
+            raise ValueError(f"Invalid formula: {formula!r}")
+
+        coefficients = Counter()
+        for term in terms:
+            sign, magnitude, tag = term.groups()
+            coefficients[tag] += int(magnitude or 1) * (1 if sign == "+" else -1)
+
+        coefficients = {tag: weight for tag, weight in coefficients.items() if weight}
+        unknown_depths = coefficients.keys() - tag_depths.keys()
+        if unknown_depths:
+            raise ValueError(f"Missing depth for {formula!r}: {sorted(unknown_depths)}")
+
+        targets = [row[3]] if has_selected_tag else list(coefficients)
+        for target in targets:
+            if target not in coefficients:
+                raise ValueError(f"Target {target!r} is absent from {formula!r}.")
+
+            sources = [tag for tag in coefficients if tag != target]
+            if not sources:
+                continue
+
+            depth = tag_depths[target]
+            highest_source_depth = min(tag_depths[tag] for tag in sources)
+            if highest_source_depth < depth:
+                direction = "downwards"
+            elif highest_source_depth == depth:
+                direction = "same-level"
+            else:
+                direction = "upwards"
+
+            weights = np.array(
+                [-coefficients[tag] / coefficients[target] for tag in sources],
+                dtype=np.float64,
+            )
+            rules_by_stage[depth, direction].append(
+                (start, end, formula, target, sources, weights)
+            )
+            formula_tags.update(coefficients)
+
+    # Align both taxonomy version and SIC to the fact rows by accession number.
+    filings = sub[["adsh", "version", "sic"]].dropna(
+        subset=["adsh", "version"]
+    ).copy()
+    filings["sic"] = pd.to_numeric(filings["sic"], errors="raise")
+    filings = filings.drop_duplicates()
+    if filings["adsh"].duplicated().any():
+        raise ValueError("sub has conflicting version or SIC values for an adsh.")
+    filings = filings.set_index("adsh")
+
+    needed_tags = sorted(formula_tags.union(feature_tags))
+    facts = (
+        df.loc[
+            df["adsh"].isin(filings.index) & df["tag"].isin(needed_tags),
+            ["adsh", "tag", "reported_figure"],
+        ]
+        .dropna(subset=["reported_figure"])
+        .drop_duplicates()
+    )
+
+    formula_facts = facts.loc[facts["tag"].isin(formula_tags)]
+    if formula_facts.duplicated(["adsh", "tag"]).any():
+        raise ValueError("df has conflicting figures for the same (adsh, formula tag).")
+
+    # Feature-only tags require presence, so their numeric value is irrelevant.
+    figures = (
+        facts.drop_duplicates(["adsh", "tag"])
+        .pivot(index="adsh", columns="tag", values="reported_figure")
+        .reindex(index=filings.index, columns=needed_tags)
+        .astype(np.float64)
+    )
+
+    if len(filings) < 2:
+        raise ValueError("At least two filings are required for a train/test split.")
+
+    train_rows, _ = train_test_split(
+        np.arange(len(filings)),
+        test_size=min(int(np.ceil(test_size * len(filings))), len(filings) - 1),
+        random_state=random_state,
+    )
+    is_train = np.zeros(len(filings), dtype=bool)
+    is_train[train_rows] = True
+
+    values = figures.to_numpy(copy=True)
+    originally_reported = ~np.isnan(values)
+    computed = np.zeros(values.shape, dtype=bool)
+    versions = filings["version"].to_numpy()
+    sic_values = filings["sic"].to_numpy(dtype=np.float64, na_value=np.nan)
+
+    tag_index = {tag: position for position, tag in enumerate(needed_tags)}
+    feature_columns = [tag_index[tag] for tag in feature_tags]
+    feature_position = {tag: position for position, tag in enumerate(feature_tags)}
+
+    def make_features(rows, target):
+        missing = np.isnan(values[np.ix_(rows, feature_columns)])
+        if target in feature_position:
+            # Assess applicability under the same target-present assumption
+            # used to construct the training labels.
+            missing[:, feature_position[target]] = False
+
+        features = pd.DataFrame(missing, columns=feature_names)
+        features["sic"] = sic_values[rows]
+        return features
+
+    max_tag_depth = max(tag_depths.values(), default=0)
+    stages = [
+        ("up", depth, direction)
+        for depth in range(max_tag_depth, 0, -1)
+        for direction in ("upwards", "same-level")
+    ] + [
+        ("down", depth, direction)
+        for depth in range(1, max_tag_depth + 1)
+        for direction in ("downwards", "same-level")
+    ]
+
+    diagnostic_columns = [
+        "pass", "direction", "depth", *range_columns, "selected_tag",
+        "model", "feature_tags", "uses_sic", "n_train", "n_true", "n_test",
+        "n_test_true", "n_test_false", "n_test_false_positive",
+        "n_test_false_negative", "test_accuracy", "precision",
+        "false_positive_rate", "false_negative_rate", "accepted",
+        "status", "n_filled",
+    ]
+    diagnostics = []
+    total_checks = sum(
+        len(rules_by_stage[depth, direction])
+        for _, depth, direction in stages
+    )
+
+    with tqdm(total=total_checks, desc="Learning and applying arcs", unit="arc") as bar:
+        for pass_name, depth, direction in stages:
+            pending = []
+
+            for start, end, formula, target, sources, weights in rules_by_stage[
+                depth, direction
+            ]:
+                bar.update()
+                target_column = tag_index[target]
+                source_columns = [tag_index[tag] for tag in sources]
+                in_range = np.flatnonzero((versions >= start) & (versions <= end))
+
+                source_values = values[np.ix_(in_range, source_columns)]
+                source_missing = np.isnan(source_values)
+                candidate = np.where(source_missing, 0.0, source_values) @ weights
+                usable = (~source_missing).any(axis=1) & np.isfinite(candidate)
+
+                # Only original target figures supply ground-truth labels.
+                evaluated = usable & originally_reported[in_range, target_column]
+                labeled_rows = in_range[evaluated]
+                actual = values[labeled_rows, target_column]
+                estimated = candidate[evaluated]
+                scale = np.maximum(np.abs(actual), np.abs(estimated))
+                holds = np.abs(actual - estimated) <= atol + rtol * scale
+
+                train = is_train[labeled_rows]
+                y_train = holds[train]
+                y_test = holds[~train]
+                n_true = int(y_train.sum())
+                n_test_true = int(y_test.sum())
+                n_test_false = len(y_test) - n_test_true
+
+                diagnostic = {
+                    "pass": pass_name,
+                    "direction": direction,
+                    "depth": depth,
+                    "version_from": start,
+                    "version_to": end,
+                    "formula": formula,
+                    "selected_tag": target,
+                    "model": None,
+                    "feature_tags": feature_tags,
+                    "uses_sic": False,
+                    "n_train": len(y_train),
+                    "n_true": n_true,
+                    "n_test": len(y_test),
+                    "n_test_true": n_test_true,
+                    "n_test_false": n_test_false,
+                    "accepted": False,
+                    "n_filled": 0,
+                }
+                diagnostics.append(diagnostic)
+
+                if n_true < min_true:
+                    diagnostic["status"] = "insufficient_training_positives"
+                    continue
+                if not len(y_test):
+                    diagnostic["status"] = "no_test_filings"
+                    continue
+
+                if y_train.all():
+                    model = DummyClassifier(strategy="constant", constant=True)
+                else:
+                    model = LGBMClassifier(
+                        objective="binary",
+                        n_estimators=n_estimators,
+                        learning_rate=learning_rate,
+                        max_depth=max_depth,
+                        num_leaves=min(31, 2**max_depth) if max_depth > 0 else 31,
+                        min_child_samples=min_child_samples,
+                        class_weight={False: false_positive_weight, True: 1.0},
+                        random_state=random_state,
+                        n_jobs=n_jobs,
+                        verbosity=-1,
+                    )
+
+                X_train = make_features(labeled_rows[train], target)
+                X_test = make_features(labeled_rows[~train], target)
+                model.fit(X_train, y_train)
+                predicted = np.asarray(model.predict(X_test), dtype=bool)
+
+                tp = int(np.count_nonzero(predicted & y_test))
+                fp = int(np.count_nonzero(predicted & ~y_test))
+                fn = n_test_true - tp
+                accuracy = float(np.mean(predicted == y_test))
+                precision = tp / (tp + fp) if tp + fp else np.nan
+                accepted = bool(
+                    accuracy >= min_test_accuracy
+                    and np.isfinite(precision)
+                    and precision >= min_precision
+                )
+
+                diagnostic.update(
+                    model=model,
+                    uses_sic=isinstance(model, LGBMClassifier),
+                    n_test_false_positive=fp,
+                    n_test_false_negative=fn,
+                    test_accuracy=accuracy,
+                    precision=precision,
+                    false_positive_rate=fp / n_test_false if n_test_false else np.nan,
+                    false_negative_rate=fn / n_test_true if n_test_true else np.nan,
+                    accepted=accepted,
+                    status="accepted" if accepted else "below_threshold",
+                )
+
+                if not accepted:
+                    continue
+
+                fillable = usable & np.isnan(values[in_range, target_column])
+                fill_rows = in_range[fillable]
+                if fill_rows.size:
+                    applicable = np.asarray(
+                        model.predict(make_features(fill_rows, target)), dtype=bool
+                    )
+                    pending.append((
+                        target_column,
+                        fill_rows[applicable],
+                        candidate[fillable][applicable],
+                        diagnostic,
+                    ))
+
+            # Every model in this stage reads the same figures. The first
+            # accepted rule proposing a value for a cell wins.
+            for target_column, rows, estimates, diagnostic in pending:
+                still_missing = np.isnan(values[rows, target_column])
+                filled_rows = rows[still_missing]
+                values[filled_rows, target_column] = estimates[still_missing]
+                computed[filled_rows, target_column] = True
+                diagnostic["n_filled"] = int(still_missing.sum())
+
+    applicability = pd.DataFrame.from_records(
+        diagnostics, columns=diagnostic_columns
+    )
+    filled_figures = pd.DataFrame(values, index=figures.index, columns=figures.columns)
+    computed_mask = pd.DataFrame(computed, index=figures.index, columns=figures.columns)
+    return applicability, filled_figures, computed_mask
+
+
+def save_applicability_json(
+    applicability: pd.DataFrame,
+    relevant_tags: list[str],
+    filename: str | Path,
+) -> int:
+    """Save accepted production rules and return the number of exported entries."""
+    from sklearn.dummy import DummyClassifier
+
+    columns = [
+        "pass",
+        "direction",
+        "depth",
+        "version_from",
+        "version_to",
+        "formula",
+        "selected_tag",
+        "model",
+        "feature_tags",
+    ]
+    accepted = applicability.loc[
+        applicability["accepted"].fillna(False), columns
+    ]
+
+    term_pattern = re.compile(r"([+-])(?:(\d+)\*)?([^+\-*\s]+)")
+    stage_offsets = {
+        ("up", "upwards"): 0,
+        ("up", "same-level"): 1,
+        ("down", "downwards"): 0,
+        ("down", "same-level"): 1,
+    }
+    wanted_tags = set(relevant_tags)
+    rules = []
+
+    for row_order, row in enumerate(accepted.itertuples(index=False, name=None)):
+        (
+            pass_name, direction, depth, version_from, version_to,
+            formula, target, model, feature_tags,
+        ) = row
+
+        stage_key = (
+            0 if pass_name == "up" else 1,
+            -int(depth) if pass_name == "up" else int(depth),
+            stage_offsets[pass_name, direction],
+        )
+
+        expression = formula if formula.startswith(("+", "-")) else "+" + formula
+        terms = list(term_pattern.finditer(expression))
+        if not terms or "".join(term.group() for term in terms) != expression:
+            raise ValueError(f"Invalid formula: {formula!r}")
+
+        coefficients = Counter()
+        for term in terms:
+            sign, magnitude, tag = term.groups()
+            coefficients[tag] += int(magnitude or 1) * (1 if sign == "+" else -1)
+
+        if not coefficients[target]:
+            raise ValueError(f"Target {target!r} is absent from {formula!r}.")
+
+        dependencies = {
+            tag for tag, coefficient in coefficients.items()
+            if coefficient and tag != target
+        }
+
+        is_dummy = isinstance(model, DummyClassifier)
+        uses_sic = False
+        if is_dummy:
+            if model.classes_.tolist() != [True]:
+                raise ValueError("Expected the pipeline's constant-True dummy model.")
+            feature_tags = ()
+        else:
+            feature_tags = tuple(feature_tags)
+            booster = model.booster_
+            feature_names = booster.feature_name()
+            uses_sic = bool(feature_names and feature_names[-1] == "sic")
+            expected_count = len(feature_tags) + int(uses_sic)
+
+            if len(feature_names) != expected_count:
+                raise ValueError(f"Feature count does not match model for {target!r}.")
+
+            split_counts = booster.feature_importance(importance_type="split")
+            # Only tag-missingness columns can depend on earlier arcs.
+            tag_split_counts = split_counts[:len(feature_tags)]
+            dependencies.update(
+                tag for tag, count in zip(feature_tags, tag_split_counts)
+                if count > 0 and tag != target
+            )
+
+        rules.append({
+            "stage_key": stage_key,
+            "row_order": row_order,
+            "version_from": int(version_from),
+            "version_to": int(version_to),
+            "formula": formula,
+            "selected_tag": target,
+            "model": model,
+            "is_dummy": is_dummy,
+            "feature_tags": feature_tags,
+            "uses_sic": uses_sic,
+            "dependencies": dependencies,
+        })
+
+    rules.sort(key=lambda rule: (rule["stage_key"], rule["row_order"]))
+    stage_numbers = {
+        key: number
+        for number, key in enumerate(
+            sorted({rule["stage_key"] for rule in rules}), start=1
+        )
+    }
+
+    # The set of active rules is constant between successive boundaries.
+    boundaries = sorted(
+        {rule["version_from"] for rule in rules}
+        | {rule["version_to"] + 1 for rule in rules}
+    )
+    retained_ranges = [[] for _ in rules]
+
+    for start, next_start in zip(boundaries, boundaries[1:]):
+        needed = wanted_tags.copy()
+        inputs_from_stage = set()
+        current_stage = None
+
+        for rule_index in range(len(rules) - 1, -1, -1):
+            rule = rules[rule_index]
+            if not rule["version_from"] <= start <= rule["version_to"]:
+                continue
+
+            if rule["stage_key"] != current_stage:
+                # Rules in a stage read the values available before that stage.
+                needed.update(inputs_from_stage)
+                inputs_from_stage.clear()
+                current_stage = rule["stage_key"]
+
+            if rule["selected_tag"] not in needed:
+                continue
+
+            inputs_from_stage.update(rule["dependencies"])
+            ranges = retained_ranges[rule_index]
+            if ranges and ranges[-1][1] + 1 == start:
+                ranges[-1] = (ranges[-1][0], next_start - 1)
+            else:
+                ranges.append((start, next_start - 1))
+
+    entries = []
+    shared_layout = None
+
+    for order, (rule, ranges) in enumerate(zip(rules, retained_ranges), start=1):
+        if not ranges:
+            continue
+
+        model_text = None
+        if not rule["is_dummy"]:
+            layout = (rule["feature_tags"], rule["uses_sic"])
+            if shared_layout is None:
+                shared_layout = layout
+            elif layout != shared_layout:
+                raise ValueError(
+                    "Exported LightGBM models have different feature orders or SIC layouts."
+                )
+
+            model_text = rule["model"].booster_.model_to_string()
+
+        for version_from, version_to in ranges:
+            entries.append({
+                "stage": stage_numbers[rule["stage_key"]],
+                "order": order,
+                "version_from": version_from,
+                "version_to": version_to,
+                "formula": rule["formula"],
+                "selected_tag": rule["selected_tag"],
+                "model_text": model_text,
+                "is_dummy": rule["is_dummy"],
+            })
+
+    feature_tags, uses_sic = shared_layout if shared_layout is not None else ((), False)
+    payload = {
+        "feature_tags": list(feature_tags),
+        "uses_sic": uses_sic,
+        "rules": entries,
+    }
+
+    with Path(filename).open("w", encoding="utf-8") as file:
+        json.dump(payload, file, ensure_ascii=False, allow_nan=False, indent=2)
+        file.write("\n")
+
+    return len(entries)
