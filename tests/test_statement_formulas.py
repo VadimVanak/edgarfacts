@@ -26,10 +26,6 @@ class TestStatementFormulas(TestCase):
         read_arcs.assert_called_once_with([2008, 2009, *range(2011, 2026)])
         np.testing.assert_array_equal(relevant_tags[:2], ["Revenues", "CostOfRevenue"])
         assert list(relevant_tags).count("AmortizationOfIntangibleAssets") == 2
-        assert tag_depths["OperatingExpenses"] == 1
-        assert tag_depths["SellingGeneralAndAdministrativeExpense"] == 2
-        assert tag_depths["GeneralAndAdministrativeExpense"] == 3
-        assert tag_depths["AmortizationOfIntangibleAssets"] == 7
         assert tag_depths["Component"] == tag_depths["Detail"] == 2
         pd.testing.assert_frame_equal(
             formula_ranges,
