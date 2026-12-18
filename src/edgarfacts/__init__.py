@@ -25,10 +25,13 @@ from .validation.checks import check_submissions_and_facts, check_build_base_fig
 # Public transformations
 from .transforms.figures import build_base_figures, build_base_figures_v2
 
-# Pivotization 
+from .transforms.taxonomy.formulas import build_statement_formulas
+
+# Pivotization
 from .transforms.pivotize import transform_and_pivot_figures
 
 __all__ = [
+    "build_statement_formulas",
     "get_logger",
     "extract_submissions_and_facts",
     "check_submissions_and_facts",
