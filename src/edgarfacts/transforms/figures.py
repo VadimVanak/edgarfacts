@@ -67,8 +67,24 @@ def _ensure_sub_schema(sub_df: pd.DataFrame) -> None:
         raise ValueError(f"sub_df missing required columns: {missing}")
 
 
-def _normalize_fact_dtypes(facts_df: pd.DataFrame) -> pd.DataFrame:
+def _normalize_fact_dtypes(
+    facts_df: pd.DataFrame, *, filter_dates: bool = False
+) -> pd.DataFrame:
     df = facts_df.copy()
+    if filter_dates:
+        # Second-resolution dates can exceed the range of later pandas joins.
+        # Match the extraction and period bounds before processing amendments.
+        for col in ("start", "end"):
+            if not pd.api.types.is_datetime64_any_dtype(df[col]):
+                date_format = "mixed" if int(pd.__version__.split(".")[0]) >= 2 else None
+                df[col] = pd.to_datetime(df[col], format=date_format, errors="coerce")
+        valid = (
+            (df["start"] >= pd.Timestamp("1900-01-01"))
+            & (df["end"] < pd.Timestamp("2101-01-01"))
+            & (df["start"] <= df["end"])
+        )
+        if not valid.all():
+            df = df.loc[valid].copy()
     df["adsh"] = pd.to_numeric(df["adsh"], errors="raise").astype("int64")
     # tag kept as-is (often category); avoid forcing to str here
     df["start"] = df["start"].astype(config.DATETIME_DTYPE)
@@ -293,6 +309,9 @@ def build_base_figures_v2(
     """
     Build figures and enriched submissions using supplied outlier corrections.
 
+    Ignore facts with missing or invalid dates, dates outside 1900–2100,
+    or a start after the end. Instants with equal dates remain valid.
+
     After amendment processing and conflict removal, match facts on
     (adsh, tag, start, end). A matching true_value replaces the fact value,
     or removes the fact if missing. Unmatched facts retain their values.
@@ -327,7 +346,7 @@ def build_base_figures_v2(
     if missing:
         raise ValueError(f"outlier_df missing required columns: {missing}")
 
-    facts = _normalize_fact_dtypes(facts_df)
+    facts = _normalize_fact_dtypes(facts_df, filter_dates=True)
 
     # 1) Copy missing facts to amendments before applying filing-specific corrections.
     facts = canonicalize_and_merge_amendments(facts, sub_df)
