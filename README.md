@@ -170,3 +170,5 @@ figures, submissions = build_base_figures_v2(
 ```
 
 Include the taxonomy `version` in `sub_df` and supply `sic` when available. Missing SIC stays missing. Each filing and date interval runs independently. The plan can use inputs outside `relevant_tags` and filters the output after completing all stages. Omit `relevant_tags` to retain all tags. Pass `applicability_plan=None` to skip formula computation.
+
+Newly trained LightGBM rules use the signed formula estimate (`arc_value`) after the tag missingness indicators and before SIC. The estimate uses the source figures available at the start of the stage. The exported `uses_arc_value` flag preserves this layout. Older plans still load with their original features. Retrain and export rules to use the new input.

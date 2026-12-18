@@ -55,7 +55,7 @@ class TestApplicability(TestCase):
         self.assertTrue(payload["uses_sic"])
         self.assertEqual(payload["feature_tags"], ["Total", "Source"])
         model = Booster(model_str=payload["rules"][0]["model_text"])
-        self.assertEqual(model.feature_name(), ["feature_0", "feature_1", "sic"])
+        self.assertEqual(model.feature_name(), ["feature_0", "feature_1", "arc_value", "sic"])
 
     def test_rejected_rule_is_excluded(self):
         diagnostics, _, mask = self.learn(min_true=101)
@@ -87,3 +87,33 @@ class TestApplicability(TestCase):
         filled = result[result.is_computed]
         self.assertEqual(filled.adsh.tolist(), [1])
         self.assertEqual(filled.value.tolist(), [10.0])
+
+    def test_arc_value_alone_predicts_applicability_before_and_after_export(self):
+        from edgarfacts.transforms.compute.applicability_plan import apply_applicability_plan
+
+        sub = pd.DataFrame(dict(adsh=range(102), version=2022, sic=1000))
+        facts = pd.DataFrame(
+            [(i, "Source", 5 if i % 2 == 0 else 8) for i in range(102)]
+            + [(i, "Total", 10) for i in range(100)],
+            columns=["adsh", "tag", "reported_figure"],
+        )
+        formulas = pd.DataFrame([dict(version_from=2022, version_to=2022,
+                                      formula="Total-2*Source", selected_tag="Total")])
+        diagnostics, figures, mask = learn_formula_applicability(
+            {"Total": 1, "Source": 2}, facts, sub, ["Total", "Source"],
+            formulas_df=formulas, min_child_samples=2,
+        )
+        self.assertEqual(mask.index[mask["Total"]].tolist(), [100])
+        self.assertEqual(figures.loc[100, "Total"], 10)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "rules.json"
+            save_applicability_json(diagnostics, ["Total"], path)
+            plan = load_applicability_json(path)
+        self.assertTrue(plan.uses_arc_value)
+        rows = facts.rename(columns={"reported_figure": "value"}).assign(
+            start=1, end=1, is_computed=False
+        )
+        result = apply_applicability_plan(rows, sub, plan)
+        filled = result[result.is_computed]
+        self.assertEqual(filled.adsh.tolist(), [100])
+        self.assertEqual(filled.value.tolist(), [10])
