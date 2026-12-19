@@ -16,42 +16,7 @@ import pandas as pd
 from ..logging_utils import get_logger
 
 logger = get_logger()
-
-
-def learn_formula_applicability(
-    formula_ranges: dict[str, int],
-    df: pd.DataFrame,
-    sub: pd.DataFrame,
-    relevant_tags: list[str],
-    *,
-    formulas_df: pd.DataFrame,
-    min_true: int = 10,
-    min_test_accuracy: float = 0.90,
-    min_precision: float = 0.95,
-    false_positive_weight: float = 5.0,
-    test_size: float = 0.25,
-    rtol: float = 1e-5,
-    atol: float = 1e-4,
-    n_estimators: int = 100,
-    learning_rate: float = 0.1,
-    max_depth: int = 3,
-    min_child_samples: int = 20,
-    random_state: int = 0,
-    n_jobs: int = 1,
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Return applicability diagnostics, filled figures, and a computed mask.
-
-    Pass the tag-depth mapping as formula_ranges and the versioned formula
-    DataFrame as formulas_df. Both are returned by build_statement_formulas().
-    """
-    return _learn_formula_applicability(
-        formula_ranges, df, sub, relevant_tags, by_interval=False,
-        formulas_df=formulas_df, min_true=min_true, min_test_accuracy=min_test_accuracy,
-        min_precision=min_precision, false_positive_weight=false_positive_weight,
-        test_size=test_size, rtol=rtol, atol=atol, n_estimators=n_estimators,
-        learning_rate=learning_rate, max_depth=max_depth, min_child_samples=min_child_samples,
-        random_state=random_state, n_jobs=n_jobs,
-    )
+_DENSE_LIMIT = 4 * 1024**3
 
 
 def learn_formula_applicability_v2(
@@ -76,22 +41,44 @@ def learn_formula_applicability_v2(
     n_jobs: int = 1,
     scratch_dir: str | Path | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Learn rules from adsh, tag, start, end and value columns.
+    """Run the filing learner with one synthetic accession per complete interval.
 
-    Return diagnostics, filled figures and a computed mask. The latter two
-    use an (adsh, start, end) MultiIndex. All intervals of a filing stay
-    together in the train/test split. Rows missing either date are excluded.
-    Set scratch_dir to a disk directory to back the figures and mask with
-    temporary files. Space remains in use while the returned arrays are live.
+    Each interval participates independently in the train/test split. Restore
+    the original (adsh, start, end) labels on both returned tables.
     """
-    return _learn_formula_applicability(
-        formula_ranges, df, sub, relevant_tags, by_interval=True,
+    keys = ["adsh", "start", "end"]
+    logger.info("Indexing reporting intervals for %d facts", len(df))
+    groups = df.groupby(keys, sort=False, observed=True, dropna=True)
+    codes = groups.ngroup()
+    intervals = groups.size().index
+    del groups
+    valid = codes.notna()
+    facts = df[["tag", "value"]].copy(deep=False)
+    if not valid.all():
+        facts = facts.loc[valid]
+        codes = codes.loc[valid]
+    facts.columns = ["tag", "reported_figure"]
+    facts.insert(0, "adsh", codes.to_numpy(dtype=np.int64))
+    del codes, valid
+
+    metadata = sub[["adsh", "sic", "version"]].drop_duplicates()
+    submissions = pd.DataFrame({
+        "adsh": np.arange(len(intervals)),
+        "original": intervals.get_level_values("adsh"),
+    }).merge(metadata.rename(columns={"adsh": "original"}), on="original", how="inner")
+    submissions = submissions.drop(columns="original")
+    logger.info("Prepared %d intervals as synthetic accessions", len(intervals))
+    diagnostics, figures, computed = learn_formula_applicability(
+        formula_ranges, facts, submissions, relevant_tags,
         formulas_df=formulas_df, min_true=min_true, min_test_accuracy=min_test_accuracy,
         min_precision=min_precision, false_positive_weight=false_positive_weight,
         test_size=test_size, rtol=rtol, atol=atol, n_estimators=n_estimators,
         learning_rate=learning_rate, max_depth=max_depth, min_child_samples=min_child_samples,
         random_state=random_state, n_jobs=n_jobs, scratch_dir=scratch_dir,
     )
+    labels = intervals.take(figures.index.to_numpy(dtype=np.intp))
+    figures.index = computed.index = labels
+    return diagnostics, figures, computed
 
 
 def _matrix(shape, dtype, scratch_dir):
@@ -137,13 +124,12 @@ def _populate_values(
     return values
 
 
-def _learn_formula_applicability(
+def learn_formula_applicability(
     formula_ranges: dict[str, int],
     df: pd.DataFrame,
     sub: pd.DataFrame,
     relevant_tags: list[str],
     *,
-    by_interval: bool,
     formulas_df: pd.DataFrame,
     min_true: int = 10,
     min_test_accuracy: float = 0.90,
@@ -160,6 +146,13 @@ def _learn_formula_applicability(
     n_jobs: int = 1,
     scratch_dir: str | Path | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Return applicability diagnostics, filled figures, and a computed mask.
+
+    Pass the tag-depth mapping as formula_ranges and the versioned formula
+    DataFrame as formulas_df. Both are returned by build_statement_formulas().
+    Large, sparsely populated results use pandas sparse columns. Otherwise
+    scratch_dir optionally backs the dense output with temporary files.
+    """
     from lightgbm import LGBMClassifier
     from sklearn.dummy import DummyClassifier
     from sklearn.model_selection import train_test_split
@@ -254,35 +247,21 @@ def _learn_formula_applicability(
     filings = filings.set_index("adsh")
 
     needed_tags = sorted(formula_tags.union(feature_tags))
-    keys = ["adsh", "start", "end"] if by_interval else ["adsh"]
-    value_col = "value" if by_interval else "reported_figure"
-    eligible = df["adsh"].isin(filings.index)
-    if by_interval:
-        eligible &= df["start"].notna() & df["end"].notna()
-        logger.info("Indexing reporting intervals for %d facts", len(df))
-        parts = []
-        for start in range(0, len(df), 500_000):
-            block = slice(start, start + 500_000)
-            parts.append(df.iloc[block].loc[eligible.iloc[block], keys].drop_duplicates())
-        unique = pd.concat(parts, ignore_index=True).drop_duplicates() if parts else df[keys]
-        index = pd.MultiIndex.from_frame(unique)
-        del parts, unique
-    else:
-        index = filings.index
-
+    index = filings.index
     columns = pd.Index(needed_tags, name="tag")
     required = len(index) * len(columns) * 9
-    if by_interval:
-        logger.info(
-            "Preparing %d intervals x %d tags (%.2f GB for figures and mask on %s)",
-            len(index), len(columns), required / 1e9, "disk" if scratch_dir else "RAM",
+    sparse = required > _DENSE_LIMIT and len(df) < len(index) * len(columns) // 4
+    if sparse:
+        logger.info("Using sparse columns to avoid %.2f GB of dense storage", required / 1e9)
+        values, computed = _sparse_columns(df, index, columns, formula_tags)
+    else:
+        if scratch_dir is not None and shutil.disk_usage(scratch_dir).free < required:
+            raise OSError(f"Need {required / 1e9:.2f} GB free in {scratch_dir} for figures and mask.")
+        values = _populate_values(
+            df, df["adsh"].isin(index), ["adsh"], "reported_figure",
+            index, columns, formula_tags, scratch_dir=scratch_dir,
         )
-    if scratch_dir is not None and shutil.disk_usage(scratch_dir).free < required:
-        raise OSError(f"Need {required / 1e9:.2f} GB free in {scratch_dir} for figures and mask.")
-    values = _populate_values(
-        df, eligible, keys, value_col, index, columns, formula_tags, scratch_dir=scratch_dir
-    )
-    del eligible
+        computed = _matrix(values.shape, np.bool_, scratch_dir)
 
     if len(filings) < 2:
         raise ValueError("At least two filings are required for a train/test split.")
@@ -294,15 +273,6 @@ def _learn_formula_applicability(
     )
     is_train = np.zeros(len(filings), dtype=bool)
     is_train[train_rows] = True
-    if by_interval:
-        # Expand filing metadata only after assigning the train/test split.
-        accessions = index.get_level_values("adsh")
-        is_train = is_train[filings.index.get_indexer(accessions)]
-        filings = filings.reindex(accessions)
-
-    computed = _matrix(values.shape, np.bool_, scratch_dir)
-    if by_interval:
-        logger.info("Figures populated. Starting arc learning")
     versions = filings["version"].to_numpy()
     sic_values = filings["sic"].to_numpy(dtype=np.float64, na_value=np.nan)
 
@@ -311,6 +281,12 @@ def _learn_formula_applicability(
     feature_position = {tag: position for position, tag in enumerate(feature_tags)}
 
     def make_features(rows, target, arc_values):
+        # A constant classifier ignores its inputs. Preserve the feature names
+        # and shape without materializing a potentially huge training matrix.
+        if sparse and isinstance(model, DummyClassifier):
+            names = [*feature_names, "arc_value", "arc_near_zero", "sic"]
+            return pd.DataFrame(np.broadcast_to(False, (len(rows), len(names))),
+                                columns=names, copy=False)
         # Gather one column at a time instead of copying a float64 feature matrix.
         missing = np.empty((len(rows), len(feature_columns)), dtype=bool, order="F")
         for position, column in enumerate(feature_columns):
@@ -368,9 +344,13 @@ def _learn_formula_applicability(
         for start, end, formula, target, sources, weights in track_progress(rules):
             target_column = tag_index[target]
             source_columns = [tag_index[tag] for tag in sources]
-            in_range = np.flatnonzero((versions >= start) & (versions <= end))
-
-            source_values = values[np.ix_(in_range, source_columns)]
+            if sparse:
+                rows = np.unique(np.concatenate([values.data[c].index.values for c in source_columns]))
+                in_range = rows[(versions[rows] >= start) & (versions[rows] <= end)]
+                source_values = np.column_stack([values[in_range, c] for c in source_columns])
+            else:
+                in_range = np.flatnonzero((versions >= start) & (versions <= end))
+                source_values = values[np.ix_(in_range, source_columns)]
             source_missing = np.isnan(source_values)
             candidate = np.where(source_missing, 0.0, source_values) @ weights
             usable = (~source_missing).any(axis=1) & np.isfinite(candidate)
@@ -438,7 +418,9 @@ def _learn_formula_applicability(
             X_train = make_features(labeled_rows[train], target, estimated[train])
             X_test = make_features(labeled_rows[~train], target, estimated[~train])
             model.fit(X_train, y_train)
+            del X_train
             predicted = np.asarray(model.predict(X_test), dtype=bool)
+            del X_test
 
             tp = int(np.count_nonzero(predicted & y_test))
             fp = int(np.count_nonzero(predicted & ~y_test))
@@ -493,6 +475,8 @@ def _learn_formula_applicability(
     applicability = pd.DataFrame.from_records(
         diagnostics, columns=diagnostic_columns
     )
+    if sparse:
+        return applicability, values.frame(index, columns), computed.frame(index, columns)
     filled_figures = pd.DataFrame(values, index=index, columns=columns, copy=False)
     computed_mask = pd.DataFrame(computed, index=index, columns=columns, copy=False)
     return applicability, filled_figures, computed_mask
@@ -699,3 +683,59 @@ def save_applicability_json(
         file.write("\n")
 
     return len(entries)
+
+
+class _SparseColumns:
+    """Store only present rows per tag, keyed by positional accession ID."""
+
+    def __init__(self, columns, fill):
+        self.fill = fill
+        self.data = [
+            pd.Series(index=pd.Index([], dtype="int64"), dtype=type(fill))
+            for _ in columns
+        ]
+
+    def __getitem__(self, key):
+        rows, col = key
+        return self.data[col].reindex(rows, fill_value=self.fill).to_numpy()
+
+    def __setitem__(self, key, values):
+        rows, col = key
+        if rows.size:
+            # The stage commit checks that these cells are still missing.
+            self.data[col] = pd.concat([self.data[col], pd.Series(values, index=rows)])
+
+    def frame(self, index, columns):
+        # Convert one column at a time so even the returned tables stay sparse.
+        result = {}
+        for tag, series in zip(columns, self.data):
+            dense = np.full(len(index), self.fill)
+            dense[series.index] = series.to_numpy()
+            result[tag] = pd.arrays.SparseArray(dense, fill_value=self.fill)
+        # Passing columns to this constructor can temporarily densify every array.
+        frame = pd.DataFrame(result, index=index, copy=False)
+        frame.columns = columns
+        return frame
+
+
+def _sparse_columns(df, index, columns, formula_tags):
+    values = _SparseColumns(columns, np.nan)
+    computed = _SparseColumns(columns, False)
+    groups = df.groupby("tag", observed=True, sort=False).indices
+    for col, tag in enumerate(columns):
+        if tag not in groups:
+            continue
+        positions = groups[tag]
+        rows = index.get_indexer(df["adsh"].iloc[positions])
+        amounts = df["reported_figure"].iloc[positions].to_numpy(dtype=float, na_value=np.nan)
+        keep = (rows >= 0) & ~np.isnan(amounts)
+        series = pd.Series(amounts[keep], index=rows[keep])
+        if series.index.duplicated().any():
+            first = series[~series.index.duplicated()]
+            if tag in formula_tags and not np.array_equal(
+                series.to_numpy(), first.reindex(series.index).to_numpy()
+            ):
+                raise ValueError("df has conflicting figures for the same (adsh, formula tag).")
+            series = first
+        values.data[col] = series
+    return values, computed

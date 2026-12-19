@@ -175,7 +175,7 @@ Newly trained LightGBM rules use the signed formula estimate (`arc_value`) and a
 
 ### Learn rules by reporting interval
 
-`learn_formula_applicability_v2` accepts facts with columns `adsh`, `tag`, `start`, `end`, and `value`. It returns diagnostics, filled figures, and a computed mask. The figures and mask use an `(adsh, start, end)` index. Rows missing either date are excluded. All intervals for a filing stay together in the train/test split.
+`learn_formula_applicability_v2` accepts facts with columns `adsh`, `tag`, `start`, `end`, and `value`. It returns diagnostics, filled figures, and a computed mask. The figures and mask use an `(adsh, start, end)` index. Rows missing either date are excluded. V2 assigns one synthetic accession per distinct interval and calls `learn_formula_applicability` with that interval’s SIC and taxonomy version. Different intervals from one filing can now land on opposite sides of the train/test split.
 
 ```python
 from edgarfacts import learn_formula_applicability_v2
@@ -185,10 +185,13 @@ diagnostics, figures, computed = learn_formula_applicability_v2(
 )
 ```
 
-For large interval datasets, pass `scratch_dir="/path/to/local/disk"` to
-`learn_formula_applicability_v2` to store the figures and computed mask in
-temporary memory-mapped files. Choose a writable disk directory with at least
-9 bytes per interval × tag cell plus free space for other work. Avoid RAM-backed
-filesystems. The files remain allocated while the returned arrays or views are
-alive. This option trades disk I/O for lower RAM pressure. Inputs, indexes,
-training features and models still require RAM. The default uses RAM only.
+When the dense figures and mask would exceed 4 GiB and the input row count
+is less than a quarter of the matrix cell count, the learner stores only
+present values and returns pandas sparse columns (NaN for absent values,
+False for uncomputed cells). This mode bypasses `scratch_dir`. Avoid converting
+the whole result to dense arrays on memory-constrained machines.
+
+For smaller or denser results, `scratch_dir="/path/to/local/disk"` optionally
+backs the figures and mask with temporary files. These require 9 bytes per
+interval × tag cell and remain allocated while the returned arrays are live.
+Training features, models and input data still require RAM.
