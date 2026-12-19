@@ -212,3 +212,41 @@ The JSON export records the training threshold. To use it at inference,
 pass `min_prediction_probability=plan.min_prediction_probability` alongside
 `applicability_plan=plan`. Omitting the argument always uses 0.5. Older
 plans report 0.5. Changing the runtime threshold only affects exported rules.
+
+### Keep lower-quality fills separate
+
+Both learners accept `conditional_min_test_accuracy` and `conditional_min_precision`.
+For example, use standard thresholds of 0.85 and 0.97 and conditional thresholds
+of 0.75 and 0.90. A rule that fails standard acceptance but meets both conditional
+thresholds gets status `conditionally_accepted`. Omitted thresholds inherit their
+standard counterparts. Rules still need sufficient training positives, test
+observations and a defined precision. Conditional rules never fill training data.
+The JSON exporter stores them under `conditional_rules` for requested targets.
+
+```python
+figures, submissions = build_base_figures_v2(
+    logger, facts_df, sub_df, outlier_df,
+    relevant_tags=relevant_tags, applicability_plan=plan,
+    min_prediction_probability=0.8,
+    conditional_min_prediction_probability=0.6,
+)
+```
+
+In this example, standard rules scoring above 0.8 participate in subsequent
+stages. Scores above 0.6 through 0.8 are held for cells that remain missing.
+Conditional rules run last and must score above 0.6. If the lower cutoff is
+omitted, conditional rules use the standard cutoff and no lower-scoring
+standard proposals are kept. Constant-True models bypass the score check.
+Fallbacks never serve as arithmetic inputs or model features. Standard fills
+take priority, then lower-scoring standard proposals, then conditional rules.
+
+V2 returns an integer `is_computed` column. Use explicit comparisons when filtering.
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Reported figure |
+| 1 | Standard arc or inferred quarter |
+| 2 | Lower-probability or conditionally accepted fill |
+
+Use `figures.loc[figures.is_computed.ne(0)]` for all computed figures or
+`figures.loc[figures.is_computed.eq(2)]` for fallbacks alone.

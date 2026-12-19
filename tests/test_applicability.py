@@ -65,6 +65,43 @@ class TestApplicability(TestCase):
             ):
                 self.learn(min_prediction_probability=threshold)
 
+    def test_conditional_rules_export_without_training_fills(self):
+        import numpy as np
+        from unittest.mock import patch
+        from edgarfacts.transforms.compute.applicability_plan import apply_applicability_plan
+
+        def all_positive(features):
+            return np.tile([0.1, 0.9], (len(features), 1))
+
+        with patch("lightgbm.LGBMClassifier.predict_proba", side_effect=all_positive):
+            rejected, _, _ = self.learn(mixed=True, min_child_samples=2)
+            diagnostics, _, mask = self.learn(
+                mixed=True, min_child_samples=2,
+                conditional_min_test_accuracy=0.1, conditional_min_precision=0.1,
+            )
+        self.assertEqual(rejected.loc[0, "status"], "below_threshold")
+        self.assertFalse(diagnostics.loc[0, "accepted"])
+        self.assertTrue(diagnostics.loc[0, "conditionally_accepted"])
+        self.assertEqual(diagnostics.loc[0, "status"], "conditionally_accepted")
+        self.assertFalse(mask.to_numpy().any())
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "rules.json"
+            self.assertEqual(save_applicability_json(diagnostics, ["Total"], path), 1)
+            data = json.loads(path.read_text())
+            self.assertEqual(data["rules"], [])
+            self.assertEqual(len(data["conditional_rules"]), 1)
+            plan = load_applicability_json(path)
+        facts = pd.DataFrame(dict(adsh=[1], tag="Source", start=1, end=2,
+                                  value=5., is_computed=False))
+        sub = pd.DataFrame(dict(adsh=[1], version=2022, sic=1000))
+        result = apply_applicability_plan(facts, sub, plan)
+        self.assertEqual(result.set_index("tag").loc["Total", "is_computed"], 2)
+
+    def test_invalid_conditional_thresholds(self):
+        for name in ("conditional_min_test_accuracy", "conditional_min_precision"):
+            with self.assertRaisesRegex(ValueError, "Conditional"):
+                self.learn(**{name: 1.1})
+
     def test_constant_rule_fills_only_missing_in_range(self):
         diagnostics, figures, mask = self.learn()
         self.assertEqual(diagnostics.loc[0, "n_filled"], 1)
@@ -114,7 +151,7 @@ class TestApplicability(TestCase):
         sub = pd.DataFrame(dict(adsh=[3, 2, 1], version=[2023, 2022, 2022],
                                 sic=[1000, 2000, 1000]))
         result = apply_applicability_plan(facts, sub, plan)
-        filled = result[result.is_computed]
+        filled = result[result.is_computed.eq(1)]
         self.assertEqual(filled.adsh.tolist(), [1])
         self.assertEqual(filled.value.tolist(), [10.0])
 
@@ -144,7 +181,7 @@ class TestApplicability(TestCase):
             start=1, end=1, is_computed=False
         )
         result = apply_applicability_plan(rows, sub, plan)
-        filled = result[result.is_computed]
+        filled = result[result.is_computed.eq(1)]
         self.assertEqual(filled.adsh.tolist(), [100])
         self.assertEqual(filled.value.tolist(), [10])
 
@@ -177,7 +214,7 @@ class TestApplicability(TestCase):
             start=1, end=1, is_computed=False
         )
         result = apply_applicability_plan(rows, sub, plan)
-        filled = result[result.is_computed]
+        filled = result[result.is_computed.eq(1)]
         self.assertEqual(filled.adsh.tolist(), [201, 202, 203])
         self.assertEqual(filled.value.tolist(), [-0.75, 0.0, 0.75])
 

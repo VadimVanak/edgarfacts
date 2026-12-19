@@ -38,12 +38,22 @@ class ApplicabilityPlan:
     uses_arc_value: bool = False
     uses_arc_near_zero: bool = False
     min_prediction_probability: float = 0.5
+    conditional_rules: tuple[_Rule, ...] = ()
 
 
 def _validate_probability(value):
     if not 0 <= value <= 1:
         raise ValueError("min_prediction_probability must be between 0 and 1.")
     return float(value)
+
+
+def _prediction_floor(standard, conditional):
+    standard = _validate_probability(standard)
+    if conditional is None:
+        return standard
+    if not 0 <= conditional <= standard:
+        raise ValueError("conditional_min_prediction_probability must be between 0 and min_prediction_probability.")
+    return float(conditional)
 
 
 def load_applicability_json(filename: str | Path) -> ApplicabilityPlan:
@@ -60,7 +70,8 @@ def load_applicability_json(filename: str | Path) -> ApplicabilityPlan:
     expected_count = len(features) + sum((uses_arc_value, uses_arc_near_zero, uses_sic))
     stages = defaultdict(list)
     models = {}
-    for entry in sorted(data["rules"], key=lambda r: (r["stage"], r["order"])):
+
+    def compile_rule(entry):
         start, end = entry["version_from"], entry["version_to"]
         if start > end:
             raise ValueError("Invalid version interval.")
@@ -85,21 +96,37 @@ def load_applicability_json(filename: str | Path) -> ApplicabilityPlan:
                     raise ValueError(f"Feature count mismatch for {target!r}.")
                 models[text] = model
             model = models[text]
-        stages[entry["stage"]].append(_Rule(start, end, target_index, sources, weights, model))
+        return _Rule(start, end, target_index, sources, weights, model)
+
+    def priority(entry):
+        return entry["stage"], entry["order"]
+
+    for entry in sorted(data["rules"], key=priority):
+        stages[entry["stage"]].append(compile_rule(entry))
+    conditional_rules = tuple(
+        compile_rule(entry) for entry in sorted(data.get("conditional_rules", []), key=priority)
+    )
     return ApplicabilityPlan(
         tuple(positions), len(features), uses_sic, tuple(map(tuple, stages.values())),
+        conditional_rules=conditional_rules,
         uses_arc_value=uses_arc_value,
         uses_arc_near_zero=uses_arc_near_zero,
         min_prediction_probability=_validate_probability(data.get("min_prediction_probability", 0.5)),
     )
 
 
-def _execute(plan, values, versions, sic, *, logger, batch_index, batch_count, min_prediction_probability):
-    computed = np.zeros(values.shape, dtype=bool)
-    stage_count = len(plan.stages)
+def _execute(
+    plan, values, versions, sic, *, logger, batch_index, batch_count,
+    min_prediction_probability, prediction_floor,
+):
+    computed = np.zeros(values.shape, dtype=np.int8)
+    deferred = []
+    stages = plan.stages + ((plan.conditional_rules,) if plan.conditional_rules else ())
+    stage_count = len(stages)
     total = batch_count * stage_count
     interval = (total + 9) // 10
-    for stage_number, stage in enumerate(plan.stages, start=1):
+    for stage_number, stage in enumerate(stages, start=1):
+        conditional = stage_number > len(plan.stages)
         pending = []
         for rule in stage:
             rows = np.flatnonzero(
@@ -128,15 +155,24 @@ def _execute(plan, values, versions, sic, *, logger, batch_index, batch_count, m
                 if plan.uses_sic:
                     inputs.append(sic[rows])
                 features = np.column_stack(inputs)
-                accepted = rule.model.predict(features, num_threads=1) > min_prediction_probability
+                scores = rule.model.predict(features, num_threads=1)
+                if conditional:
+                    accepted = scores > prediction_floor
+                else:
+                    accepted = scores > min_prediction_probability
+                    low = (scores > prediction_floor) & ~accepted
+                    if low.any():
+                        deferred.append((rule.target, rows[low], estimates[low]))
                 rows, estimates = rows[accepted], estimates[accepted]
-            pending.append((rule.target, rows, estimates))
+            if rows.size:
+                proposals = deferred if conditional else pending
+                proposals.append((rule.target, rows, estimates))
 
         # Commit in priority order only after all predictions have read the snapshot.
         for target, rows, estimates in pending:
             available = np.isnan(values[rows, target])
             values[rows[available], target] = estimates[available]
-            computed[rows[available], target] = True
+            computed[rows[available], target] = 1
 
         completed = batch_index * stage_count + stage_number
         if completed % interval == 0 or completed == total:
@@ -144,15 +180,22 @@ def _execute(plan, values, versions, sic, *, logger, batch_index, batch_count, m
                 f"Arc computation {100 * completed // total}% complete "
                 f"(batch {batch_index + 1}/{batch_count}, stage {stage_number}/{stage_count})"
             )
+    # No prediction reads a fallback, even through a missingness feature.
+    for target, rows, estimates in deferred:
+        available = np.isnan(values[rows, target])
+        values[rows[available], target] = estimates[available]
+        computed[rows[available], target] = 2
     return computed
 
 
 def apply_applicability_plan(
-    rows, sub, plan, *, logger=logging.getLogger(__name__), min_prediction_probability: float = 0.5
+    rows, sub, plan, *, logger=logging.getLogger(__name__), min_prediction_probability: float = 0.5,
+    conditional_min_prediction_probability: float | None = None,
 ):
     """Run independent (filing, start, end) snapshots in bounded batches."""
-    min_prediction_probability = _validate_probability(min_prediction_probability)
-    if not plan.stages:
+    prediction_floor = _prediction_floor(min_prediction_probability, conditional_min_prediction_probability)
+    rows = rows.astype({"is_computed": "int8"}, copy=False)
+    if not plan.stages and not plan.conditional_rules:
         logger.info('Skipping arc computation because the plan has no rules')
         return rows
     if "version" not in sub:
@@ -163,7 +206,7 @@ def apply_applicability_plan(
     # Shared filings can have several companies. Resolve each field independently.
     grouped = meta.groupby("adsh", sort=False)
     meta = grouped.first().where(grouped.nunique() == 1)
-    facts = rows.loc[rows["tag"].isin(plan.tags)].set_index("adsh")
+    facts = rows.loc[rows["tag"].isin(plan.tags) & rows["is_computed"].ne(2)].set_index("adsh")
     updates = []
     ids = facts.index.unique()
     offsets = range(0, len(ids), 5000)
@@ -179,13 +222,18 @@ def apply_applicability_plan(
         computed = _execute(
             plan, values, versions, sic,
             logger=logger, batch_index=batch_index, batch_count=len(offsets),
-            min_prediction_probability=min_prediction_probability,
+            min_prediction_probability=min_prediction_probability, prediction_floor=prediction_floor,
         )
         i, j = np.nonzero(computed)
         if i.size:
             update = wide.index.take(i).to_frame(index=False)
             update["tag"] = np.asarray(plan.tags, dtype=object)[j]
             update["value"] = values[i, j]
-            update["is_computed"] = True
+            update["is_computed"] = computed[i, j]
             updates.append(update)
+    if updates and rows["is_computed"].eq(2).any():
+        # A repeated call may replace a previous fallback with a stronger value.
+        keys = ["adsh", "tag", "start", "end"]
+        replaced = pd.MultiIndex.from_frame(pd.concat(updates, ignore_index=True)[keys])
+        rows = rows.loc[~(rows["is_computed"].eq(2) & pd.MultiIndex.from_frame(rows[keys]).isin(replaced))]
     return _append_updates(rows, updates)

@@ -31,6 +31,8 @@ def learn_formula_applicability_v2(
     min_test_accuracy: float = 0.90,
     min_precision: float = 0.95,
     min_prediction_probability: float = 0.5,
+    conditional_min_test_accuracy: float | None = None,
+    conditional_min_precision: float | None = None,
     false_positive_weight: float = 5.0,
     test_size: float = 0.25,
     rtol: float = 1e-5,
@@ -76,6 +78,8 @@ def learn_formula_applicability_v2(
         formulas_df=formulas_df, min_true=min_true, min_test_accuracy=min_test_accuracy,
         min_precision=min_precision, false_positive_weight=false_positive_weight,
         min_prediction_probability=min_prediction_probability,
+        conditional_min_test_accuracy=conditional_min_test_accuracy,
+        conditional_min_precision=conditional_min_precision,
         test_size=test_size, rtol=rtol, atol=atol, n_estimators=n_estimators,
         learning_rate=learning_rate, max_depth=max_depth, min_child_samples=min_child_samples,
         random_state=random_state, n_jobs=n_jobs, scratch_dir=scratch_dir,
@@ -147,11 +151,12 @@ def _retained_ranges(rules, wanted_tags):
             if not rule["version_from"] <= start <= rule["version_to"]:
                 continue
 
-            if rule["stage_key"] != current_stage:
+            stage = "conditional" if rule.get("conditional") else rule["stage_key"]
+            if stage != current_stage:
                 # Rules in a stage read the values available before that stage.
                 needed.update(inputs_from_stage)
                 inputs_from_stage.clear()
-                current_stage = rule["stage_key"]
+                current_stage = stage
 
             if rule["selected_tag"] not in needed:
                 continue
@@ -177,6 +182,8 @@ def learn_formula_applicability(
     min_test_accuracy: float = 0.90,
     min_precision: float = 0.95,
     min_prediction_probability: float = 0.5,
+    conditional_min_test_accuracy: float | None = None,
+    conditional_min_precision: float | None = None,
     false_positive_weight: float = 5.0,
     test_size: float = 0.25,
     rtol: float = 1e-5,
@@ -193,6 +200,8 @@ def learn_formula_applicability(
 
     Pass the tag-depth mapping as formula_ranges and the versioned formula
     DataFrame as formulas_df. Both are returned by build_statement_formulas().
+    Conditional thresholds default to their standard counterparts. Rules that
+    only meet conditional thresholds are exported without filling training data.
     Only check arcs and version ranges that can supply relevant_tags directly
     or through later stages. Disjoint retained ranges are trained separately.
     Large, sparsely populated results use pandas sparse columns. Otherwise
@@ -220,6 +229,12 @@ def learn_formula_applicability(
         raise ValueError("test_size must be between 0 and 1.")
     if not 0 <= min_test_accuracy <= 1 or not 0 <= min_precision <= 1:
         raise ValueError("Accuracy and precision thresholds must be between 0 and 1.")
+    if conditional_min_test_accuracy is None:
+        conditional_min_test_accuracy = min_test_accuracy
+    if conditional_min_precision is None:
+        conditional_min_precision = min_precision
+    if not 0 <= conditional_min_test_accuracy <= 1 or not 0 <= conditional_min_precision <= 1:
+        raise ValueError("Conditional accuracy and precision thresholds must be between 0 and 1.")
     if not np.isfinite(false_positive_weight) or false_positive_weight <= 0:
         raise ValueError("false_positive_weight must be finite and positive.")
 
@@ -395,7 +410,7 @@ def learn_formula_applicability(
         "n_test_true", "n_test_false", "n_test_false_positive",
         "n_test_false_negative", "test_accuracy", "precision",
         "false_positive_rate", "false_negative_rate", "accepted",
-        "status", "n_filled", "min_prediction_probability",
+        "conditionally_accepted", "status", "n_filled", "min_prediction_probability",
     ]
     diagnostics = []
     total_checks = sum(map(len, rules_by_stage.values()))
@@ -461,6 +476,7 @@ def learn_formula_applicability(
                 "n_test_true": n_test_true,
                 "n_test_false": n_test_false,
                 "accepted": False,
+                "conditionally_accepted": False,
                 "n_filled": 0,
                 "min_prediction_probability": min_prediction_probability,
             }
@@ -507,6 +523,12 @@ def learn_formula_applicability(
                 and precision >= min_precision
             )
 
+            conditional = bool(
+                not accepted
+                and accuracy >= conditional_min_test_accuracy
+                and np.isfinite(precision)
+                and precision >= conditional_min_precision
+            )
             diagnostic.update(
                 model=model,
                 uses_sic=isinstance(model, LGBMClassifier),
@@ -517,7 +539,9 @@ def learn_formula_applicability(
                 false_positive_rate=fp / n_test_false if n_test_false else np.nan,
                 false_negative_rate=fn / n_test_true if n_test_true else np.nan,
                 accepted=accepted,
-                status="accepted" if accepted else "below_threshold",
+                conditionally_accepted=conditional,
+                status=("accepted" if accepted else
+                        "conditionally_accepted" if conditional else "below_threshold"),
             )
 
             if not accepted:
@@ -561,7 +585,7 @@ def save_applicability_json(
     relevant_tags: list[str],
     filename: str | Path,
 ) -> int:
-    """Save accepted production rules and return the number of exported entries."""
+    """Export standard and conditional rules and return their combined entry count."""
     from sklearn.dummy import DummyClassifier
 
     columns = [
@@ -575,9 +599,12 @@ def save_applicability_json(
         "model",
         "feature_tags",
     ]
-    accepted = applicability.loc[
-        applicability["accepted"].fillna(False), columns
-    ]
+    accepted = applicability["accepted"].fillna(False).astype(bool)
+    conditional = applicability.get(
+        "conditionally_accepted", pd.Series(False, index=applicability.index)
+    ).fillna(False).astype(bool) & ~accepted
+    selected = applicability.loc[accepted | conditional, columns].copy()
+    selected["conditional"] = conditional.loc[accepted | conditional]
 
     term_pattern = re.compile(r"([+-])(?:(\d+)\*)?([^+\-*\s]+)")
     stage_offsets = {
@@ -589,10 +616,10 @@ def save_applicability_json(
     wanted_tags = set(relevant_tags)
     rules = []
 
-    for row_order, row in enumerate(accepted.itertuples(index=False, name=None)):
+    for row_order, row in enumerate(selected.itertuples(index=False, name=None)):
         (
             pass_name, direction, depth, version_from, version_to,
-            formula, target, model, feature_tags,
+            formula, target, model, feature_tags, is_conditional,
         ) = row
 
         stage_key = (
@@ -653,6 +680,7 @@ def save_applicability_json(
         rules.append({
             "stage_key": stage_key,
             "row_order": row_order,
+            "conditional": is_conditional,
             "version_from": int(version_from),
             "version_to": int(version_to),
             "formula": formula,
@@ -674,9 +702,15 @@ def save_applicability_json(
         )
     }
 
+    # Conditional outputs are terminal. Only requested targets can be useful,
+    # and their inputs may come from any completed standard stage.
+    rules = [r for r in rules if not r["conditional"]] + [
+        r for r in rules if r["conditional"] and r["selected_tag"] in wanted_tags
+    ]
     retained_ranges = _retained_ranges(rules, wanted_tags)
 
     entries = []
+    conditional_entries = []
     shared_layout = None
 
     for order, (rule, ranges) in enumerate(zip(rules, retained_ranges), start=1):
@@ -699,7 +733,8 @@ def save_applicability_json(
             model_text = rule["model"].booster_.model_to_string()
 
         for version_from, version_to in ranges:
-            entries.append({
+            branch = conditional_entries if rule["conditional"] else entries
+            branch.append({
                 "stage": stage_numbers[rule["stage_key"]],
                 "order": order,
                 "version_from": version_from,
@@ -726,13 +761,14 @@ def save_applicability_json(
         "uses_arc_near_zero": uses_arc_near_zero,
         "uses_sic": uses_sic,
         "rules": entries,
+        "conditional_rules": conditional_entries,
     }
 
     with Path(filename).open("w", encoding="utf-8") as file:
         json.dump(payload, file, ensure_ascii=False, allow_nan=False, indent=2)
         file.write("\n")
 
-    return len(entries)
+    return len(entries) + len(conditional_entries)
 
 
 class _SparseColumns:
