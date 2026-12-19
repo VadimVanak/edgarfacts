@@ -89,6 +89,37 @@ def learn_formula_applicability_v2(
     )
 
 
+def _populate_values(df, eligible, keys, value_col, index, columns, formula_tags, *, batch_size=500_000):
+    """Scatter facts into one float64 matrix with bounded temporary storage."""
+    values = np.full((len(index), len(columns)), np.nan, dtype=np.float64, order="F")
+    conflict = f"df has conflicting figures for the same ({', '.join(keys)}, formula tag)."
+    for start in range(0, len(df), batch_size):
+        block = slice(start, start + batch_size)
+        batch = df.iloc[block]
+        keep = eligible.iloc[block] & batch["tag"].isin(columns) & batch[value_col].notna()
+        facts = batch.loc[keep, [*keys, "tag", value_col]].drop_duplicates()
+        if facts.empty:
+            continue
+
+        duplicates = facts.duplicated([*keys, "tag"])
+        if facts.loc[duplicates, "tag"].isin(formula_tags).any():
+            raise ValueError(conflict)
+        facts = facts.loc[~duplicates]
+        labels = pd.MultiIndex.from_frame(facts[keys]) if len(keys) > 1 else facts[keys[0]]
+        rows = index.get_indexer(labels)
+        cols = columns.get_indexer(facts["tag"])
+        incoming = facts[value_col].to_numpy(dtype=np.float64)
+
+        # Across batches, preserve the first feature-only value and reject
+        # conflicting formula values just as for duplicates within a batch.
+        previous = values[rows, cols]
+        empty = np.isnan(previous)
+        if facts.loc[~empty & (previous != incoming), "tag"].isin(formula_tags).any():
+            raise ValueError(conflict)
+        values[rows[empty], cols[empty]] = incoming[empty]
+    return values
+
+
 def _learn_formula_applicability(
     formula_ranges: dict[str, int],
     df: pd.DataFrame,
@@ -214,22 +245,9 @@ def _learn_formula_applicability(
     else:
         index = filings.index
 
-    facts = (
-        df.loc[eligible & df["tag"].isin(needed_tags), [*keys, "tag", value_col]]
-        .dropna(subset=[value_col])
-        .drop_duplicates()
-    )
-    formula_facts = facts.loc[facts["tag"].isin(formula_tags)]
-    if formula_facts.duplicated([*keys, "tag"]).any():
-        raise ValueError(f"df has conflicting figures for the same ({', '.join(keys)}, formula tag).")
-
-    # Feature-only tags require presence, so their numeric value is irrelevant.
-    figures = (
-        facts.drop_duplicates([*keys, "tag"])
-        .pivot(index=keys, columns="tag", values=value_col)
-        .reindex(index=index, columns=needed_tags)
-        .astype(np.float64)
-    )
+    columns = pd.Index(needed_tags, name="tag")
+    values = _populate_values(df, eligible, keys, value_col, index, columns, formula_tags)
+    del eligible
 
     if len(filings) < 2:
         raise ValueError("At least two filings are required for a train/test split.")
@@ -243,11 +261,10 @@ def _learn_formula_applicability(
     is_train[train_rows] = True
     if by_interval:
         # Expand filing metadata only after assigning the train/test split.
-        accessions = figures.index.get_level_values("adsh")
+        accessions = index.get_level_values("adsh")
         is_train = is_train[filings.index.get_indexer(accessions)]
         filings = filings.reindex(accessions)
 
-    values = figures.to_numpy(copy=True)
     originally_reported = ~np.isnan(values)
     computed = np.zeros(values.shape, dtype=bool)
     versions = filings["version"].to_numpy()
@@ -258,7 +275,10 @@ def _learn_formula_applicability(
     feature_position = {tag: position for position, tag in enumerate(feature_tags)}
 
     def make_features(rows, target, arc_values):
-        missing = np.isnan(values[np.ix_(rows, feature_columns)])
+        # Gather one column at a time instead of copying a float64 feature matrix.
+        missing = np.empty((len(rows), len(feature_columns)), dtype=bool, order="F")
+        for position, column in enumerate(feature_columns):
+            np.isnan(values[rows, column], out=missing[:, position])
         if target in feature_position:
             # Assess applicability under the same target-present assumption
             # used to construct the training labels.
@@ -436,8 +456,8 @@ def _learn_formula_applicability(
     applicability = pd.DataFrame.from_records(
         diagnostics, columns=diagnostic_columns
     )
-    filled_figures = pd.DataFrame(values, index=figures.index, columns=figures.columns)
-    computed_mask = pd.DataFrame(computed, index=figures.index, columns=figures.columns)
+    filled_figures = pd.DataFrame(values, index=index, columns=columns, copy=False)
+    computed_mask = pd.DataFrame(computed, index=index, columns=columns, copy=False)
     return applicability, filled_figures, computed_mask
 
 

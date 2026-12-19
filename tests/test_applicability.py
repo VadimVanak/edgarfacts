@@ -191,3 +191,28 @@ class TestIntervalApplicability(TestCase):
     def test_conflicting_values_within_interval(self):
         with self.assertRaisesRegex(ValueError, "conflicting figures"):
             self.learn([(0, "A", 1, 3, 5), (0, "A", 1, 3, 6)])
+
+    def test_batch_boundaries_preserve_first_features_and_detect_conflicts(self):
+        from edgarfacts.transforms.applicability import _populate_values
+
+        keys = ["adsh", "start", "end"]
+        facts = pd.DataFrame([
+            (2, 1, 2, "A", 0), (1, 2, 2, "Feature", 4),
+            (1, 2, 2, "Feature", 8), (2, 1, 2, "A", 0),
+            (1, 1, 2, "Other", 7),
+        ], columns=[*keys, "tag", "value"])
+        facts["tag"] = facts["tag"].astype("category")
+        index = pd.MultiIndex.from_frame(facts[keys].drop_duplicates())
+        columns = pd.Index(["A", "Feature", "Absent"], name="tag")
+
+        def populate():
+            return _populate_values(facts, facts.adsh.notna(), keys, "value",
+                                    index, columns, {"A"}, batch_size=2)
+
+        expected = pd.DataFrame({"A": [0., None, None], "Feature": [None, 4., None],
+                                 "Absent": [float("nan")] * 3})
+        pd.testing.assert_frame_equal(pd.DataFrame(populate(), columns=columns),
+                                      expected.rename_axis(columns="tag"))
+        facts.loc[3, "value"] = 1
+        with self.assertRaisesRegex(ValueError, "conflicting figures"):
+            populate()
