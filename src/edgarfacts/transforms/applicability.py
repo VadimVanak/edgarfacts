@@ -124,6 +124,44 @@ def _populate_values(
     return values
 
 
+def _retained_ranges(rules, wanted_tags):
+    """Trace dependencies backwards through rules sorted in execution order."""
+    # The set of active rules is constant between successive boundaries.
+    boundaries = sorted(
+        {rule["version_from"] for rule in rules}
+        | {rule["version_to"] + 1 for rule in rules}
+    )
+    retained_ranges = [[] for _ in rules]
+
+    for start, next_start in zip(boundaries, boundaries[1:]):
+        needed = wanted_tags.copy()
+        inputs_from_stage = set()
+        current_stage = None
+
+        for rule_index in range(len(rules) - 1, -1, -1):
+            rule = rules[rule_index]
+            if not rule["version_from"] <= start <= rule["version_to"]:
+                continue
+
+            if rule["stage_key"] != current_stage:
+                # Rules in a stage read the values available before that stage.
+                needed.update(inputs_from_stage)
+                inputs_from_stage.clear()
+                current_stage = rule["stage_key"]
+
+            if rule["selected_tag"] not in needed:
+                continue
+
+            inputs_from_stage.update(rule["dependencies"])
+            ranges = retained_ranges[rule_index]
+            if ranges and ranges[-1][1] + 1 == start:
+                ranges[-1] = (ranges[-1][0], next_start - 1)
+            else:
+                ranges.append((start, next_start - 1))
+
+    return retained_ranges
+
+
 def learn_formula_applicability(
     formula_ranges: dict[str, int],
     df: pd.DataFrame,
@@ -150,6 +188,8 @@ def learn_formula_applicability(
 
     Pass the tag-depth mapping as formula_ranges and the versioned formula
     DataFrame as formulas_df. Both are returned by build_statement_formulas().
+    Only check arcs and version ranges that can supply relevant_tags directly
+    or through later stages. Disjoint retained ranges are trained separately.
     Large, sparsely populated results use pandas sparse columns. Otherwise
     scratch_dir optionally backs the dense output with temporary files.
     """
@@ -182,8 +222,7 @@ def learn_formula_applicability(
     has_selected_tag = "selected_tag" in formulas_df
     rule_columns = range_columns + (["selected_tag"] if has_selected_tag else [])
 
-    rules_by_stage = defaultdict(list)
-    formula_tags = set()
+    candidates_by_stage = defaultdict(list)
 
     for row in formulas_df[rule_columns].drop_duplicates().itertuples(
         index=False, name=None
@@ -231,10 +270,47 @@ def learn_formula_applicability(
                 [-coefficients[tag] / coefficients[target] for tag in sources],
                 dtype=np.float64,
             )
-            rules_by_stage[depth, direction].append(
-                (start, end, formula, target, sources, weights)
+            candidates_by_stage[depth, direction].append({
+                "version_from": start,
+                "version_to": end,
+                "selected_tag": target,
+                "dependencies": sources,
+                "formula": formula,
+                "weights": weights,
+            })
+
+    max_tag_depth = max(tag_depths.values(), default=0)
+    stages = [
+        ("up", depth, direction)
+        for depth in range(max_tag_depth, 0, -1)
+        for direction in ("upwards", "same-level")
+    ] + [
+        ("down", depth, direction)
+        for depth in range(1, max_tag_depth + 1)
+        for direction in ("downwards", "same-level")
+    ]
+
+    # Same-level rules run twice. Their usefulness can differ between passes.
+    # All potential missingness features are already requested output tags.
+    candidates = [
+        dict(rule, stage_key=stage)
+        for stage in stages
+        for rule in candidates_by_stage[stage[1:]]
+    ]
+    del candidates_by_stage
+    retained = _retained_ranges(candidates, set(feature_tags))
+    rules_by_stage = defaultdict(list)
+    formula_tags = set()
+    for rule, ranges in zip(candidates, retained):
+        for start, end in ranges:
+            target = rule["selected_tag"]
+            sources = rule["dependencies"]
+            rules_by_stage[rule["stage_key"]].append(
+                (start, end, rule["formula"], target, sources, rule["weights"])
             )
-            formula_tags.update(coefficients)
+            formula_tags.add(target)
+            formula_tags.update(sources)
+    del candidates, retained
 
     # Align both taxonomy version and SIC to the fact rows by accession number.
     filings = sub[["adsh", "version", "sic"]].dropna(
@@ -302,17 +378,6 @@ def learn_formula_applicability(
         features["sic"] = sic_values[rows]
         return features
 
-    max_tag_depth = max(tag_depths.values(), default=0)
-    stages = [
-        ("up", depth, direction)
-        for depth in range(max_tag_depth, 0, -1)
-        for direction in ("upwards", "same-level")
-    ] + [
-        ("down", depth, direction)
-        for depth in range(1, max_tag_depth + 1)
-        for direction in ("downwards", "same-level")
-    ]
-
     diagnostic_columns = [
         "pass", "direction", "depth", *range_columns, "selected_tag",
         "model", "feature_tags", "uses_sic", "n_train", "n_true", "n_test",
@@ -322,10 +387,7 @@ def learn_formula_applicability(
         "status", "n_filled",
     ]
     diagnostics = []
-    total_checks = sum(
-        len(rules_by_stage[depth, direction])
-        for _, depth, direction in stages
-    )
+    total_checks = sum(map(len, rules_by_stage.values()))
 
     processed = 0
 
@@ -340,7 +402,7 @@ def learn_formula_applicability(
 
     for pass_name, depth, direction in stages:
         pending = []
-        rules = rules_by_stage[depth, direction]
+        rules = rules_by_stage[pass_name, depth, direction]
         for start, end, formula, target, sources, weights in track_progress(rules):
             target_column = tag_index[target]
             source_columns = [tag_index[tag] for tag in sources]
@@ -600,38 +662,7 @@ def save_applicability_json(
         )
     }
 
-    # The set of active rules is constant between successive boundaries.
-    boundaries = sorted(
-        {rule["version_from"] for rule in rules}
-        | {rule["version_to"] + 1 for rule in rules}
-    )
-    retained_ranges = [[] for _ in rules]
-
-    for start, next_start in zip(boundaries, boundaries[1:]):
-        needed = wanted_tags.copy()
-        inputs_from_stage = set()
-        current_stage = None
-
-        for rule_index in range(len(rules) - 1, -1, -1):
-            rule = rules[rule_index]
-            if not rule["version_from"] <= start <= rule["version_to"]:
-                continue
-
-            if rule["stage_key"] != current_stage:
-                # Rules in a stage read the values available before that stage.
-                needed.update(inputs_from_stage)
-                inputs_from_stage.clear()
-                current_stage = rule["stage_key"]
-
-            if rule["selected_tag"] not in needed:
-                continue
-
-            inputs_from_stage.update(rule["dependencies"])
-            ranges = retained_ranges[rule_index]
-            if ranges and ranges[-1][1] + 1 == start:
-                ranges[-1] = (ranges[-1][0], next_start - 1)
-            else:
-                ranges.append((start, next_start - 1))
+    retained_ranges = _retained_ranges(rules, wanted_tags)
 
     entries = []
     shared_layout = None
