@@ -53,9 +53,10 @@ class TestApplicability(TestCase):
         self.assertTrue(mask.loc[100, "Total"])
         payload = self.export(diagnostics, 1)
         self.assertTrue(payload["uses_sic"])
+        self.assertTrue(payload["uses_arc_near_zero"])
         self.assertEqual(payload["feature_tags"], ["Total", "Source"])
         model = Booster(model_str=payload["rules"][0]["model_text"])
-        self.assertEqual(model.feature_name(), ["feature_0", "feature_1", "arc_value", "sic"])
+        self.assertEqual(model.feature_name(), ["feature_0", "feature_1", "arc_value", "arc_near_zero", "sic"])
 
     def test_rejected_rule_is_excluded(self):
         diagnostics, _, mask = self.learn(min_true=101)
@@ -117,3 +118,36 @@ class TestApplicability(TestCase):
         filled = result[result.is_computed]
         self.assertEqual(filled.adsh.tolist(), [100])
         self.assertEqual(filled.value.tolist(), [10])
+
+    def test_near_zero_split_survives_export(self):
+        from edgarfacts.transforms.compute.applicability_plan import apply_applicability_plan
+
+        # A single split on the signed value cannot isolate the middle three cases.
+        candidates = [-1.0, -0.75, 0.0, 0.75, 1.0]
+        sub = pd.DataFrame(dict(adsh=range(205), version=2022, sic=1000))
+        facts = pd.DataFrame(
+            [(i, "Source", value / 2) for i, value in enumerate(candidates * 41)]
+            + [(i, "Total", value if abs(value) < 1 else 9)
+               for i, value in enumerate(candidates * 40)],
+            columns=["adsh", "tag", "reported_figure"],
+        )
+        formulas = pd.DataFrame([dict(version_from=2022, version_to=2022,
+                                      formula="Total-2*Source", selected_tag="Total")])
+        diagnostics, _, mask = learn_formula_applicability(
+            {"Total": 1, "Source": 2}, facts, sub, ["Total", "Source"],
+            formulas_df=formulas, max_depth=1, n_estimators=1, learning_rate=1.0,
+            false_positive_weight=1.0,
+        )
+        self.assertEqual(mask.index[mask["Total"]].tolist(), [201, 202, 203])
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "rules.json"
+            save_applicability_json(diagnostics, ["Total"], path)
+            plan = load_applicability_json(path)
+        self.assertTrue(plan.uses_arc_near_zero)
+        rows = facts.rename(columns={"reported_figure": "value"}).assign(
+            start=1, end=1, is_computed=False
+        )
+        result = apply_applicability_plan(rows, sub, plan)
+        filled = result[result.is_computed]
+        self.assertEqual(filled.adsh.tolist(), [201, 202, 203])
+        self.assertEqual(filled.value.tolist(), [-0.75, 0.0, 0.75])
