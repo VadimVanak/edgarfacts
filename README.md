@@ -184,3 +184,11 @@ diagnostics, figures, computed = learn_formula_applicability_v2(
     tag_depths, facts_df, sub_df, relevant_tags, formulas_df=formula_ranges
 )
 ```
+
+For large interval datasets, pass `scratch_dir="/path/to/local/disk"` to
+`learn_formula_applicability_v2` to store the figures and computed mask in
+temporary memory-mapped files. Choose a writable disk directory with at least
+9 bytes per interval × tag cell plus free space for other work. Avoid RAM-backed
+filesystems. The files remain allocated while the returned arrays or views are
+alive. This option trades disk I/O for lower RAM pressure. Inputs, indexes,
+training features and models still require RAM. The default uses RAM only.

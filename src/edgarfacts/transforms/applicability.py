@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import tempfile
 from collections import Counter, defaultdict
 from numbers import Integral
 from pathlib import Path
@@ -72,12 +74,15 @@ def learn_formula_applicability_v2(
     min_child_samples: int = 20,
     random_state: int = 0,
     n_jobs: int = 1,
+    scratch_dir: str | Path | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Learn rules from adsh, tag, start, end and value columns.
 
     Return diagnostics, filled figures and a computed mask. The latter two
     use an (adsh, start, end) MultiIndex. All intervals of a filing stay
     together in the train/test split. Rows missing either date are excluded.
+    Set scratch_dir to a disk directory to back the figures and mask with
+    temporary files. Space remains in use while the returned arrays are live.
     """
     return _learn_formula_applicability(
         formula_ranges, df, sub, relevant_tags, by_interval=True,
@@ -85,13 +90,25 @@ def learn_formula_applicability_v2(
         min_precision=min_precision, false_positive_weight=false_positive_weight,
         test_size=test_size, rtol=rtol, atol=atol, n_estimators=n_estimators,
         learning_rate=learning_rate, max_depth=max_depth, min_child_samples=min_child_samples,
-        random_state=random_state, n_jobs=n_jobs,
+        random_state=random_state, n_jobs=n_jobs, scratch_dir=scratch_dir,
     )
 
 
-def _populate_values(df, eligible, keys, value_col, index, columns, formula_tags, *, batch_size=500_000):
+def _matrix(shape, dtype, scratch_dir):
+    if scratch_dir is None or not all(shape):
+        return np.zeros(shape, dtype=dtype, order="F")
+    # New files are zero initialized. The mapping outlives the file handle.
+    with tempfile.TemporaryFile(dir=scratch_dir) as file:
+        return np.memmap(file, dtype=dtype, mode="w+", shape=shape, order="F")
+
+
+def _populate_values(
+    df, eligible, keys, value_col, index, columns, formula_tags, *,
+    batch_size=500_000, scratch_dir=None,
+):
     """Scatter facts into one float64 matrix with bounded temporary storage."""
-    values = np.full((len(index), len(columns)), np.nan, dtype=np.float64, order="F")
+    values = _matrix((len(index), len(columns)), np.float64, scratch_dir)
+    values.fill(np.nan)
     conflict = f"df has conflicting figures for the same ({', '.join(keys)}, formula tag)."
     for start in range(0, len(df), batch_size):
         block = slice(start, start + batch_size)
@@ -141,6 +158,7 @@ def _learn_formula_applicability(
     min_child_samples: int = 20,
     random_state: int = 0,
     n_jobs: int = 1,
+    scratch_dir: str | Path | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     from lightgbm import LGBMClassifier
     from sklearn.dummy import DummyClassifier
@@ -241,12 +259,29 @@ def _learn_formula_applicability(
     eligible = df["adsh"].isin(filings.index)
     if by_interval:
         eligible &= df["start"].notna() & df["end"].notna()
-        index = pd.MultiIndex.from_frame(df.loc[eligible, keys].drop_duplicates())
+        logger.info("Indexing reporting intervals for %d facts", len(df))
+        parts = []
+        for start in range(0, len(df), 500_000):
+            block = slice(start, start + 500_000)
+            parts.append(df.iloc[block].loc[eligible.iloc[block], keys].drop_duplicates())
+        unique = pd.concat(parts, ignore_index=True).drop_duplicates() if parts else df[keys]
+        index = pd.MultiIndex.from_frame(unique)
+        del parts, unique
     else:
         index = filings.index
 
     columns = pd.Index(needed_tags, name="tag")
-    values = _populate_values(df, eligible, keys, value_col, index, columns, formula_tags)
+    required = len(index) * len(columns) * 9
+    if by_interval:
+        logger.info(
+            "Preparing %d intervals x %d tags (%.2f GB for figures and mask on %s)",
+            len(index), len(columns), required / 1e9, "disk" if scratch_dir else "RAM",
+        )
+    if scratch_dir is not None and shutil.disk_usage(scratch_dir).free < required:
+        raise OSError(f"Need {required / 1e9:.2f} GB free in {scratch_dir} for figures and mask.")
+    values = _populate_values(
+        df, eligible, keys, value_col, index, columns, formula_tags, scratch_dir=scratch_dir
+    )
     del eligible
 
     if len(filings) < 2:
@@ -265,8 +300,9 @@ def _learn_formula_applicability(
         is_train = is_train[filings.index.get_indexer(accessions)]
         filings = filings.reindex(accessions)
 
-    originally_reported = ~np.isnan(values)
-    computed = np.zeros(values.shape, dtype=bool)
+    computed = _matrix(values.shape, np.bool_, scratch_dir)
+    if by_interval:
+        logger.info("Figures populated. Starting arc learning")
     versions = filings["version"].to_numpy()
     sic_values = filings["sic"].to_numpy(dtype=np.float64, na_value=np.nan)
 
@@ -340,7 +376,8 @@ def _learn_formula_applicability(
             usable = (~source_missing).any(axis=1) & np.isfinite(candidate)
 
             # Only original target figures supply ground-truth labels.
-            evaluated = usable & originally_reported[in_range, target_column]
+            present = ~np.isnan(values[in_range, target_column])
+            evaluated = usable & present & ~computed[in_range, target_column]
             labeled_rows = in_range[evaluated]
             actual = values[labeled_rows, target_column]
             estimated = candidate[evaluated]
@@ -430,7 +467,7 @@ def _learn_formula_applicability(
             if not accepted:
                 continue
 
-            fillable = usable & np.isnan(values[in_range, target_column])
+            fillable = usable & ~present
             fill_rows = in_range[fillable]
             if fill_rows.size:
                 fill_values = candidate[fillable]

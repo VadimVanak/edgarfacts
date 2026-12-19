@@ -154,7 +154,7 @@ class TestApplicability(TestCase):
 
 
 class TestIntervalApplicability(TestCase):
-    def learn(self, rows):
+    def learn(self, rows, **kwargs):
         from edgarfacts import learn_formula_applicability_v2
 
         sub = pd.DataFrame(dict(adsh=range(20), version=2023, sic=1000))
@@ -163,7 +163,7 @@ class TestIntervalApplicability(TestCase):
                                       formula="Total-A-B", selected_tag="Total")])
         return learn_formula_applicability_v2(
             {"Total": 1, "A": 2, "B": 2}, facts, sub, ["Total", "A", "B"],
-            formulas_df=formulas,
+            formulas_df=formulas, **kwargs,
         )
 
     def test_exact_intervals_for_labels_and_fills(self):
@@ -216,3 +216,23 @@ class TestIntervalApplicability(TestCase):
         facts.loc[3, "value"] = 1
         with self.assertRaisesRegex(ValueError, "conflicting figures"):
             populate()
+
+    def test_disk_backing_preserves_results_and_logs_dimensions(self):
+        rows = [(i, "A", 1, 3, i) for i in range(20)]
+        rows += [(i, "Total", 1, 3, i) for i in range(19)]
+        expected = self.learn(rows)
+        with TemporaryDirectory() as folder, self.assertLogs("edgarfacts") as logs:
+            actual = self.learn(rows, scratch_dir=folder)
+            self.assertTrue(any("20 intervals x 3 tags" in msg for msg in logs.output))
+            for i in (1, 2):
+                pd.testing.assert_frame_equal(actual[i], expected[i])
+            self.assertTrue(actual[2].loc[(19, 1, 3), "Total"])
+            del actual
+
+    def test_insufficient_scratch_space(self):
+        from unittest.mock import patch
+
+        with patch("shutil.disk_usage") as usage:
+            usage.return_value.free = 0
+            with self.assertRaisesRegex(OSError, "GB free"):
+                self.learn([(0, "A", 1, 3, 5)], scratch_dir=".")
