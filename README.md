@@ -195,3 +195,9 @@ For smaller or denser results, `scratch_dir="/path/to/local/disk"` optionally
 backs the figures and mask with temporary files. These require 9 bytes per
 interval × tag cell and remain allocated while the returned arrays are live.
 Training features, models and input data still require RAM.
+
+Both applicability learners trace dependencies backward from `relevant_tags`
+before allocating figures or fitting models. They check an intermediate rule
+only where a later stage can use its result. Disjoint retained version ranges
+are trained separately, so each must meet the training and validation thresholds.
+Export repeats the dependency check using only accepted rules and their fitted models.

@@ -306,3 +306,63 @@ class TestIntervalApplicability(TestCase):
             pd.testing.assert_frame_equal(actual[i].sparse.to_dense(), expected[i])
         self.assertEqual(actual[1].loc[(100, 1, 2), "Total"], 10)
         self.assertFalse(actual[2].loc[(101, 1, 2), "Total"])
+
+
+class TestArcPruning(TestCase):
+    def learn(self, rules, depths, tags, facts=None):
+        sub = pd.DataFrame(dict(adsh=range(20), version=2022, sic=1000))
+        if facts is None:
+            facts = pd.DataFrame(columns=["adsh", "tag", "reported_figure"])
+        columns = ["version_from", "version_to", "formula", "selected_tag"]
+        return learn_formula_applicability(
+            depths, facts, sub, tags, formulas_df=pd.DataFrame(rules, columns=columns)
+        )
+
+    def test_only_useful_passes_and_versions_reach_training(self):
+        rules = [
+            (2018, 2025, "Mid-Input", "Mid"),
+            (2020, 2020, "Total-Mid", "Total"),
+            (2022, 2023, "Total-Mid", "Total"),
+            (2024, 2025, "Mid-Other", "Mid"),
+            (2018, 2025, "Unused-Other", "Unused"),
+        ]
+        depths = dict(Total=1, Mid=2, Input=2, Other=3, Unused=2)
+        diagnostics, figures, _ = self.learn(rules, depths, ["Total"])
+        checks = diagnostics[["pass", "selected_tag", "version_from", "version_to"]]
+        self.assertEqual(list(checks.itertuples(index=False, name=None)), [
+            ("up", "Mid", 2020, 2020),
+            ("up", "Mid", 2022, 2023),
+            ("up", "Total", 2020, 2020),
+            ("up", "Total", 2022, 2023),
+        ])
+        self.assertEqual(list(figures), ["Input", "Mid", "Total"])
+
+    def test_same_stage_cannot_supply_an_intermediate(self):
+        rules = [
+            (2022, 2022, "Source-Raw", "Source"),
+            (2022, 2022, "Mid-Source", "Mid"),
+            (2022, 2022, "Total-Mid", "Total"),
+        ]
+        diagnostics, _, _ = self.learn(rules, dict(Total=1, Mid=1, Source=1, Raw=1), ["Total"])
+        self.assertEqual(list(zip(diagnostics["pass"], diagnostics.selected_tag)),
+                         [("up", "Mid"), ("up", "Total"), ("down", "Total")])
+
+    def test_disconnected_rules_are_skipped_before_fact_validation(self):
+        facts = pd.DataFrame(dict(adsh=[0, 0, 0], tag=["X", "X", "Total"],
+                                  reported_figure=[1, 2, 3]))
+        diagnostics, figures, mask = self.learn(
+            [(2022, 2022, "X-Y", "X")], dict(X=1, Y=2), ["Total"], facts
+        )
+        self.assertTrue(diagnostics.empty)
+        self.assertEqual(list(figures), ["Total"])
+        self.assertEqual(figures.loc[0, "Total"], 3)
+        self.assertFalse(mask.to_numpy().any())
+
+    def test_generated_targets_are_pruned_individually(self):
+        formulas = pd.DataFrame([dict(version_from=2022, version_to=2022, formula="Total-A-B")])
+        facts = pd.DataFrame(dict(adsh=[0, 1], tag=["A", "B"], reported_figure=[4, 5]))
+        sub = pd.DataFrame(dict(adsh=[0, 1], version=2022, sic=1000))
+        diagnostics, _, _ = learn_formula_applicability(
+            dict(Total=1, A=2, B=2), facts, sub, ["Total"], formulas_df=formulas
+        )
+        self.assertEqual(diagnostics.selected_tag.tolist(), ["Total"])
