@@ -49,7 +49,7 @@ from .periods import infer_reporting_windows, compute_period_values, compute_ins
 from edgarfacts.transforms.taxonomy.reader import read_taxonomy_arcs_many
 from edgarfacts.transforms.compute.arcs_apply import apply_arcs_by_version
 from edgarfacts.transforms.compute.applicability_plan import (
-    ApplicabilityPlan, _validate_probability, apply_applicability_plan,
+    ApplicabilityPlan, _prediction_floor, apply_applicability_plan,
 )
 from edgarfacts.transforms.compute.formula_arcs import apply_formula_arcs, read_builtin_arcs
 
@@ -308,6 +308,7 @@ def build_base_figures_v2(
     *,
     arcs_df: Optional[Union[pd.DataFrame, str]] = None,
     min_prediction_probability: float = 0.5,
+    conditional_min_prediction_probability: float | None = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
     Build figures and enriched submissions using supplied outlier corrections.
@@ -324,13 +325,13 @@ def build_base_figures_v2(
     filtering to relevant_tags. None skips formulas. The legacy arcs_df keyword
     still accepts a formula table or "built-in" with its original filtering.
     Return adsh, tag, start, end, value and is_computed
-    (True for YTD differences and formula results), plus the contributing
+    (0 reported, 1 YTD or standard formula, 2 lower-quality fallback), plus the contributing
     submissions with a start one day after the ticker's prior adjusted period.
 
     For shares_outstanding_tag, keep the latest reported instant per adsh
     after input filtering, regardless of quarter windows or formula selection.
     """
-    _validate_probability(min_prediction_probability)
+    _prediction_floor(min_prediction_probability, conditional_min_prediction_probability)
     _ensure_facts_schema(facts_df)
     _ensure_sub_schema(sub_df)
     if "ticker" not in sub_df:
@@ -402,7 +403,7 @@ def build_base_figures_v2(
         shares.loc[shares["start"] == shares["end"]]
         .sort_values("end", ascending=False)
         .drop_duplicates("adsh")
-        .assign(is_computed=False)
+        .assign(is_computed=np.int8(0))
     )
 
     # Each valid end has exactly one quarter start for this ticker.
@@ -435,6 +436,7 @@ def build_base_figures_v2(
             rows = apply_applicability_plan(
                 rows, sub_df, applicability_plan, logger=logger,
                 min_prediction_probability=min_prediction_probability,
+                conditional_min_prediction_probability=conditional_min_prediction_probability,
             )
             if relevant_tags is not None:
                 rows = rows.loc[rows["tag"].isin(relevant_tags)]
@@ -442,6 +444,7 @@ def build_base_figures_v2(
         else:
             rows = apply_formula_arcs(rows, sub_df, arcs_df, logger=logger)
         rows = rows.merge(filings.drop_duplicates(), on="adsh")
+    rows["is_computed"] = rows["is_computed"].astype("int8")
     selected = _best_filings(rows, prefer_reported=use_arcs)
     # Leave formula inputs unchanged, then replace window-based share counts.
     other_tags = ~selected["tag"].isin([shares_outstanding_tag])

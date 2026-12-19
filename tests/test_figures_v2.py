@@ -174,7 +174,7 @@ class QuarterlyFiguresTests(unittest.TestCase):
         ]
         figures, sub = build(self.sub, rows, [(2, "Sales", Q2_START, Q2, 35)])
         self.assertCountEqual(figures["value"], [65, 12, 25, 35, 50])
-        computed = figures.loc[figures["is_computed"]]
+        computed = figures.loc[figures["is_computed"].eq(1)]
         self.assertEqual(
             computed[FACT_COLUMNS].values.tolist(),
             [[3, "Sales", pd.Timestamp(Q3_START), pd.Timestamp(Q3), 65.0]],
@@ -355,7 +355,7 @@ class FormulaFiguresTests(unittest.TestCase):
 
 
 class ApplicabilityPlanTests(unittest.TestCase):
-    def load(self, rules, features=(), sic=False):
+    def load(self, rules, features=(), sic=False, conditional=()):
         import json
         from pathlib import Path
         from tempfile import TemporaryDirectory
@@ -363,7 +363,10 @@ class ApplicabilityPlanTests(unittest.TestCase):
 
         with TemporaryDirectory() as folder:
             path = Path(folder) / "plan.json"
-            path.write_text(json.dumps(dict(feature_tags=features, uses_sic=sic, rules=rules)))
+            data = dict(feature_tags=features, uses_sic=sic, rules=rules)
+            if conditional:
+                data["conditional_rules"] = conditional
+            path.write_text(json.dumps(data))
             return load_applicability_json(path)
 
     def rule(self, stage, order, formula, target, start=2023, end=2023):
@@ -442,7 +445,7 @@ class ApplicabilityPlanTests(unittest.TestCase):
             "sic": [1000, 2000, None, 3000, 4000, 4000, None, None, 5000, 5000],
         })
         result = apply_applicability_plan(facts, sub, plan)
-        self.assertEqual(result.loc[result.is_computed, "adsh"].tolist(), [1, 2, 3, 4])
+        self.assertEqual(result.loc[result.is_computed.eq(1), "adsh"].tolist(), [1, 2, 3, 4])
         np.testing.assert_equal(model.predict.call_args.args[0][:, -1],
                                 np.array([np.nan, 3000, 4000, np.nan]))
 
@@ -460,3 +463,58 @@ class ApplicabilityPlanTests(unittest.TestCase):
         with self.assertLogs(__name__, level="INFO") as logs:
             build(sub, rows)
         self.assertFalse(any("arc computation" in r.getMessage().lower() for r in logs.records))
+
+    def test_fallbacks_are_terminal_and_standard_predictions_win(self):
+        from unittest.mock import patch
+
+        def learned(stage, target):
+            return dict(self.rule(stage, 1, target + "-A", target),
+                        model_text="test", is_dummy=False)
+
+        with patch("lightgbm.Booster") as booster:
+            model = booster.return_value
+            model.num_feature.return_value = 1
+            plan = self.load([
+                learned(1, "Low"), learned(1, "Better"),
+                self.rule(2, 1, "Leak-Low", "Leak"),
+                self.rule(2, 2, "Better-2*A", "Better"),
+                self.rule(3, 1, "Normal-Better", "Normal"),
+            ], features=["Low"], conditional=[
+                learned(1, "Check"),
+                self.rule(2, 1, "Fallback-Normal", "Fallback"),
+                self.rule(3, 1, "Chain-Fallback", "Chain"),
+                self.rule(4, 1, "Low-3*A", "Low"),
+                self.rule(5, 1, "ConditionalLeak-Low", "ConditionalLeak"),
+            ])
+        model.predict.return_value = np.array([0.8])
+        sub = submissions((1, "A", Q1, Q1), (2, "A", Q2, Q2)).assign(version=2023)
+        figures, _ = build(
+            sub, [(2, "A", Q2, Q2, 5)], applicability_plan=plan,
+            min_prediction_probability=0.8, conditional_min_prediction_probability=0.6,
+        )
+        self.assertTrue(pd.api.types.is_integer_dtype(figures.is_computed))
+        self.assertEqual(figures.set_index("tag").is_computed.to_dict(),
+                         dict(A=0, Better=1, Normal=1, Low=2, Check=2, Fallback=2))
+        self.assertEqual(figures.set_index("tag").value.to_dict(),
+                         dict(A=5, Better=10, Normal=10, Low=5, Check=5, Fallback=10))
+        # The conditional model must still see Low as missing.
+        np.testing.assert_array_equal(model.predict.call_args.args[0], [[1.0]])
+
+    def test_lower_probability_boundary_and_disabled_fallback(self):
+        from unittest.mock import patch
+
+        with patch("lightgbm.Booster") as booster:
+            model = booster.return_value
+            model.num_feature.return_value = 1
+            plan = self.load([dict(self.rule(1, 1, "Total-A", "Total"),
+                                   model_text="test", is_dummy=False)], features=["A"])
+        sub = submissions((1, "A", Q1, Q1), (2, "A", Q2, Q2)).assign(version=2023)
+        for floor, score in [(None, 0.7), (0.6, 0.6), (0.6, 0.5)]:
+            model.predict.return_value = np.array([score])
+            figures, _ = build(
+                sub, [(2, "A", Q2, Q2, 5)], applicability_plan=plan,
+                min_prediction_probability=0.8, conditional_min_prediction_probability=floor,
+            )
+            self.assertEqual(figures.tag.tolist(), ["A"])
+        with self.assertRaisesRegex(ValueError, "conditional_min_prediction_probability"):
+            build(sub, [], applicability_plan=plan, conditional_min_prediction_probability=0.9)
