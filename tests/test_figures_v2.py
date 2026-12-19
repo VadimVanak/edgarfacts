@@ -414,6 +414,14 @@ class ApplicabilityPlanTests(unittest.TestCase):
         np.testing.assert_equal(model.predict.call_args.args[0],
                                 np.array([[1, 0, 0, 1234], [1, 0, 0, np.nan]]))
 
+        filtered, _ = build(
+            sub, [(1, "A", Q2, Q2, 0)], relevant_tags=["Total"],
+            applicability_plan=plan, min_prediction_probability=0.51,
+        )
+        self.assertTrue(filtered.empty)
+        with self.assertRaisesRegex(ValueError, "min_prediction_probability"):
+            build(sub, [], applicability_plan=plan, min_prediction_probability=1.1)
+
     def test_shared_filings_resolve_sic_independently_of_version(self):
         from unittest.mock import patch
         from edgarfacts.transforms.compute.applicability_plan import apply_applicability_plan

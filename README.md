@@ -201,3 +201,14 @@ before allocating figures or fitting models. They check an intermediate rule
 only where a later stage can use its result. Disjoint retained version ranges
 are trained separately, so each must meet the training and validation thresholds.
 Export repeats the dependency check using only accepted rules and their fitted models.
+
+### Choose a prediction threshold
+
+Both learners and `build_base_figures_v2` accept `min_prediction_probability`
+from 0 to 1 (default 0.5). A LightGBM score must exceed the threshold for
+validation and filling. Constant-True rules remain applicable.
+
+The JSON export records the training threshold. To use it at inference,
+pass `min_prediction_probability=plan.min_prediction_probability` alongside
+`applicability_plan=plan`. Omitting the argument always uses 0.5. Older
+plans report 0.5. Changing the runtime threshold only affects exported rules.

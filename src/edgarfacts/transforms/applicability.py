@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 
 from ..logging_utils import get_logger
+from .compute.applicability_plan import _validate_probability
 
 logger = get_logger()
 _DENSE_LIMIT = 4 * 1024**3
@@ -29,6 +30,7 @@ def learn_formula_applicability_v2(
     min_true: int = 10,
     min_test_accuracy: float = 0.90,
     min_precision: float = 0.95,
+    min_prediction_probability: float = 0.5,
     false_positive_weight: float = 5.0,
     test_size: float = 0.25,
     rtol: float = 1e-5,
@@ -46,6 +48,7 @@ def learn_formula_applicability_v2(
     Each interval participates independently in the train/test split. Restore
     the original (adsh, start, end) labels on both returned tables.
     """
+    _validate_probability(min_prediction_probability)
     keys = ["adsh", "start", "end"]
     logger.info("Indexing reporting intervals for %d facts", len(df))
     groups = df.groupby(keys, sort=False, observed=True, dropna=True)
@@ -72,6 +75,7 @@ def learn_formula_applicability_v2(
         formula_ranges, facts, submissions, relevant_tags,
         formulas_df=formulas_df, min_true=min_true, min_test_accuracy=min_test_accuracy,
         min_precision=min_precision, false_positive_weight=false_positive_weight,
+        min_prediction_probability=min_prediction_probability,
         test_size=test_size, rtol=rtol, atol=atol, n_estimators=n_estimators,
         learning_rate=learning_rate, max_depth=max_depth, min_child_samples=min_child_samples,
         random_state=random_state, n_jobs=n_jobs, scratch_dir=scratch_dir,
@@ -172,6 +176,7 @@ def learn_formula_applicability(
     min_true: int = 10,
     min_test_accuracy: float = 0.90,
     min_precision: float = 0.95,
+    min_prediction_probability: float = 0.5,
     false_positive_weight: float = 5.0,
     test_size: float = 0.25,
     rtol: float = 1e-5,
@@ -197,6 +202,7 @@ def learn_formula_applicability(
     from sklearn.dummy import DummyClassifier
     from sklearn.model_selection import train_test_split
 
+    min_prediction_probability = _validate_probability(min_prediction_probability)
     tag_depths = formula_ranges
     feature_tags = tuple(dict.fromkeys(relevant_tags))
     feature_names = [f"feature_{i}" for i in range(len(feature_tags))]
@@ -278,6 +284,11 @@ def learn_formula_applicability(
                 "formula": formula,
                 "weights": weights,
             })
+
+    def predict_applicable(classifier, features):
+        if isinstance(classifier, DummyClassifier):
+            return np.ones(len(features), dtype=bool)
+        return classifier.predict_proba(features)[:, 1] > min_prediction_probability
 
     max_tag_depth = max(tag_depths.values(), default=0)
     stages = [
@@ -384,7 +395,7 @@ def learn_formula_applicability(
         "n_test_true", "n_test_false", "n_test_false_positive",
         "n_test_false_negative", "test_accuracy", "precision",
         "false_positive_rate", "false_negative_rate", "accepted",
-        "status", "n_filled",
+        "status", "n_filled", "min_prediction_probability",
     ]
     diagnostics = []
     total_checks = sum(map(len, rules_by_stage.values()))
@@ -451,6 +462,7 @@ def learn_formula_applicability(
                 "n_test_false": n_test_false,
                 "accepted": False,
                 "n_filled": 0,
+                "min_prediction_probability": min_prediction_probability,
             }
             diagnostics.append(diagnostic)
 
@@ -481,7 +493,7 @@ def learn_formula_applicability(
             X_test = make_features(labeled_rows[~train], target, estimated[~train])
             model.fit(X_train, y_train)
             del X_train
-            predicted = np.asarray(model.predict(X_test), dtype=bool)
+            predicted = predict_applicable(model, X_test)
             del X_test
 
             tp = int(np.count_nonzero(predicted & y_test))
@@ -515,8 +527,8 @@ def learn_formula_applicability(
             fill_rows = in_range[fillable]
             if fill_rows.size:
                 fill_values = candidate[fillable]
-                applicable = np.asarray(
-                    model.predict(make_features(fill_rows, target, fill_values)), dtype=bool
+                applicable = predict_applicable(
+                    model, make_features(fill_rows, target, fill_values)
                 )
                 pending.append((
                     target_column,
@@ -701,7 +713,14 @@ def save_applicability_json(
     feature_tags, uses_arc_value, uses_arc_near_zero, uses_sic = shared_layout or (
         (), False, False, False
     )
+    threshold = 0.5
+    if "min_prediction_probability" in applicability and not applicability.empty:
+        thresholds = applicability["min_prediction_probability"].unique()
+        if len(thresholds) != 1:
+            raise ValueError("Cannot export rules with different prediction thresholds.")
+        threshold = _validate_probability(thresholds[0])
     payload = {
+        "min_prediction_probability": threshold,
         "feature_tags": list(feature_tags),
         "uses_arc_value": uses_arc_value,
         "uses_arc_near_zero": uses_arc_near_zero,
