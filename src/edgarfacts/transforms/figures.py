@@ -48,7 +48,9 @@ from .periods import infer_reporting_windows, compute_period_values, compute_ins
 
 from edgarfacts.transforms.taxonomy.reader import read_taxonomy_arcs_many
 from edgarfacts.transforms.compute.arcs_apply import apply_arcs_by_version
-from edgarfacts.transforms.compute.applicability_plan import ApplicabilityPlan, apply_applicability_plan
+from edgarfacts.transforms.compute.applicability_plan import (
+    ApplicabilityPlan, _validate_probability, apply_applicability_plan,
+)
 from edgarfacts.transforms.compute.formula_arcs import apply_formula_arcs, read_builtin_arcs
 
 import gc
@@ -305,6 +307,7 @@ def build_base_figures_v2(
     shares_outstanding_tag: str = "EntityCommonStockSharesOutstanding",
     *,
     arcs_df: Optional[Union[pd.DataFrame, str]] = None,
+    min_prediction_probability: float = 0.5,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
     Build figures and enriched submissions using supplied outlier corrections.
@@ -316,6 +319,7 @@ def build_base_figures_v2(
     (adsh, tag, start, end). A matching true_value replaces the fact value,
     or removes the fact if missing. Unmatched facts retain their values.
 
+    LightGBM rules require a score strictly above min_prediction_probability.
     Pass a plan from load_applicability_json to fill missing figures before
     filtering to relevant_tags. None skips formulas. The legacy arcs_df keyword
     still accepts a formula table or "built-in" with its original filtering.
@@ -326,6 +330,7 @@ def build_base_figures_v2(
     For shares_outstanding_tag, keep the latest reported instant per adsh
     after input filtering, regardless of quarter windows or formula selection.
     """
+    _validate_probability(min_prediction_probability)
     _ensure_facts_schema(facts_df)
     _ensure_sub_schema(sub_df)
     if "ticker" not in sub_df:
@@ -427,7 +432,10 @@ def build_base_figures_v2(
         # Keep each filing's sources together until its formulas have run.
         rows = rows[columns].drop_duplicates(keys)
         if applicability_plan is not None:
-            rows = apply_applicability_plan(rows, sub_df, applicability_plan, logger=logger)
+            rows = apply_applicability_plan(
+                rows, sub_df, applicability_plan, logger=logger,
+                min_prediction_probability=min_prediction_probability,
+            )
             if relevant_tags is not None:
                 rows = rows.loc[rows["tag"].isin(relevant_tags)]
                 shares = shares.loc[shares["tag"].isin(relevant_tags)]

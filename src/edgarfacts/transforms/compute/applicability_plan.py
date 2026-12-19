@@ -37,6 +37,13 @@ class ApplicabilityPlan:
     stages: tuple[tuple[_Rule, ...], ...]
     uses_arc_value: bool = False
     uses_arc_near_zero: bool = False
+    min_prediction_probability: float = 0.5
+
+
+def _validate_probability(value):
+    if not 0 <= value <= 1:
+        raise ValueError("min_prediction_probability must be between 0 and 1.")
+    return float(value)
 
 
 def load_applicability_json(filename: str | Path) -> ApplicabilityPlan:
@@ -83,10 +90,11 @@ def load_applicability_json(filename: str | Path) -> ApplicabilityPlan:
         tuple(positions), len(features), uses_sic, tuple(map(tuple, stages.values())),
         uses_arc_value=uses_arc_value,
         uses_arc_near_zero=uses_arc_near_zero,
+        min_prediction_probability=_validate_probability(data.get("min_prediction_probability", 0.5)),
     )
 
 
-def _execute(plan, values, versions, sic, *, logger, batch_index, batch_count):
+def _execute(plan, values, versions, sic, *, logger, batch_index, batch_count, min_prediction_probability):
     computed = np.zeros(values.shape, dtype=bool)
     stage_count = len(plan.stages)
     total = batch_count * stage_count
@@ -120,7 +128,7 @@ def _execute(plan, values, versions, sic, *, logger, batch_index, batch_count):
                 if plan.uses_sic:
                     inputs.append(sic[rows])
                 features = np.column_stack(inputs)
-                accepted = rule.model.predict(features, num_threads=1) > 0.5
+                accepted = rule.model.predict(features, num_threads=1) > min_prediction_probability
                 rows, estimates = rows[accepted], estimates[accepted]
             pending.append((rule.target, rows, estimates))
 
@@ -139,8 +147,11 @@ def _execute(plan, values, versions, sic, *, logger, batch_index, batch_count):
     return computed
 
 
-def apply_applicability_plan(rows, sub, plan, *, logger=logging.getLogger(__name__)):
+def apply_applicability_plan(
+    rows, sub, plan, *, logger=logging.getLogger(__name__), min_prediction_probability: float = 0.5
+):
     """Run independent (filing, start, end) snapshots in bounded batches."""
+    min_prediction_probability = _validate_probability(min_prediction_probability)
     if not plan.stages:
         logger.info('Skipping arc computation because the plan has no rules')
         return rows
@@ -168,6 +179,7 @@ def apply_applicability_plan(rows, sub, plan, *, logger=logging.getLogger(__name
         computed = _execute(
             plan, values, versions, sic,
             logger=logger, batch_index=batch_index, batch_count=len(offsets),
+            min_prediction_probability=min_prediction_probability,
         )
         i, j = np.nonzero(computed)
         if i.size:

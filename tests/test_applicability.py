@@ -36,6 +36,35 @@ class TestApplicability(TestCase):
             self.assertEqual(save_applicability_json(diagnostics, ["Total"], path), count)
             return json.loads(path.read_text(encoding="utf-8"))
 
+    def test_threshold_controls_validation_and_filling(self):
+        import numpy as np
+        from unittest.mock import patch
+
+        def scores(features):
+            positive = np.where(features["sic"] == 1000, 0.9, 0.8)
+            if len(features) == 1:
+                positive[:] = 0.8
+            return np.column_stack((1 - positive, positive))
+
+        with patch("lightgbm.LGBMClassifier.predict_proba", side_effect=scores):
+            diagnostics, _, mask = self.learn(mixed=True, min_prediction_probability=0.8)
+            self.assertTrue(diagnostics.loc[0, "accepted"])
+            self.assertEqual(diagnostics.loc[0, "precision"], 1.0)
+            self.assertFalse(mask.to_numpy().any())
+            rejected, _, _ = self.learn(mixed=True, min_prediction_probability=0.9)
+            self.assertFalse(rejected.loc[0, "accepted"])
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "rules.json"
+            save_applicability_json(diagnostics, ["Total"], path)
+            self.assertEqual(load_applicability_json(path).min_prediction_probability, 0.8)
+
+    def test_invalid_probability(self):
+        for threshold in (-0.1, 1.1, float("nan")):
+            with self.subTest(threshold=threshold), self.assertRaisesRegex(
+                ValueError, "min_prediction_probability"
+            ):
+                self.learn(min_prediction_probability=threshold)
+
     def test_constant_rule_fills_only_missing_in_range(self):
         diagnostics, figures, mask = self.learn()
         self.assertEqual(diagnostics.loc[0, "n_filled"], 1)
@@ -220,7 +249,8 @@ class TestIntervalApplicability(TestCase):
     def test_disk_backing_preserves_results_and_logs_dimensions(self):
         rows = [(i, "A", 1, 3, i) for i in range(20)]
         rows += [(i, "Total", 1, 3, i) for i in range(19)]
-        expected = self.learn(rows)
+        expected = self.learn(rows, min_prediction_probability=1.0)
+        self.assertEqual(expected[0].loc[0, "min_prediction_probability"], 1.0)
         with TemporaryDirectory() as folder, self.assertLogs("edgarfacts") as logs:
             actual = self.learn(rows, scratch_dir=folder)
             self.assertTrue(any("20 intervals as synthetic accessions" in msg for msg in logs.output))
