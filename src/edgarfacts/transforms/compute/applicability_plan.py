@@ -36,6 +36,7 @@ class ApplicabilityPlan:
     uses_sic: bool
     stages: tuple[tuple[_Rule, ...], ...]
     uses_arc_value: bool = False
+    uses_arc_near_zero: bool = False
 
 
 def load_applicability_json(filename: str | Path) -> ApplicabilityPlan:
@@ -48,7 +49,8 @@ def load_applicability_json(filename: str | Path) -> ApplicabilityPlan:
         raise ValueError("Duplicate feature tags.")
     uses_sic = data["uses_sic"]
     uses_arc_value = data.get("uses_arc_value", False)
-    expected_count = len(features) + int(uses_arc_value) + int(uses_sic)
+    uses_arc_near_zero = data.get("uses_arc_near_zero", False)
+    expected_count = len(features) + sum((uses_arc_value, uses_arc_near_zero, uses_sic))
     stages = defaultdict(list)
     models = {}
     for entry in sorted(data["rules"], key=lambda r: (r["stage"], r["order"])):
@@ -80,6 +82,7 @@ def load_applicability_json(filename: str | Path) -> ApplicabilityPlan:
     return ApplicabilityPlan(
         tuple(positions), len(features), uses_sic, tuple(map(tuple, stages.values())),
         uses_arc_value=uses_arc_value,
+        uses_arc_near_zero=uses_arc_near_zero,
     )
 
 
@@ -109,10 +112,14 @@ def _execute(plan, values, versions, sic, *, logger, batch_index, batch_count):
                 features = np.isnan(values[rows, :plan.feature_count]).astype(float)
                 if rule.target < plan.feature_count:
                     features[:, rule.target] = 0
+                inputs = [features]
                 if plan.uses_arc_value:
-                    features = np.column_stack((features, estimates))
+                    inputs.append(estimates)
+                if plan.uses_arc_near_zero:
+                    inputs.append(np.abs(estimates) < 1.0)
                 if plan.uses_sic:
-                    features = np.column_stack((features, sic[rows]))
+                    inputs.append(sic[rows])
+                features = np.column_stack(inputs)
                 accepted = rule.model.predict(features, num_threads=1) > 0.5
                 rows, estimates = rows[accepted], estimates[accepted]
             pending.append((rule.target, rows, estimates))

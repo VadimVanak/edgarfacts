@@ -187,6 +187,7 @@ def learn_formula_applicability(
 
         features = pd.DataFrame(missing, columns=feature_names)
         features["arc_value"] = arc_values
+        features["arc_near_zero"] = np.abs(arc_values) < 1.0
         features["sic"] = sic_values[rows]
         return features
 
@@ -426,6 +427,7 @@ def save_applicability_json(
 
         is_dummy = isinstance(model, DummyClassifier)
         uses_arc_value = False
+        uses_arc_near_zero = False
         uses_sic = False
         if is_dummy:
             if model.classes_.tolist() != [True]:
@@ -436,11 +438,15 @@ def save_applicability_json(
             booster = model.booster_
             feature_names = booster.feature_name()
             uses_sic = bool(feature_names and feature_names[-1] == "sic")
-            uses_arc_value = feature_names[len(feature_tags):len(feature_tags) + 1] == ["arc_value"]
-            expected_count = len(feature_tags) + int(uses_arc_value) + int(uses_sic)
-
-            if len(feature_names) != expected_count:
+            if len(feature_names) < len(feature_tags) + int(uses_sic):
                 raise ValueError(f"Feature count does not match model for {target!r}.")
+            arc_features = feature_names[len(feature_tags):]
+            if uses_sic:
+                arc_features = arc_features[:-1]
+            uses_arc_value = "arc_value" in arc_features
+            uses_arc_near_zero = "arc_near_zero" in arc_features
+            if arc_features not in ([], ["arc_value"], ["arc_value", "arc_near_zero"]):
+                raise ValueError(f"Unexpected feature layout for {target!r}.")
 
             split_counts = booster.feature_importance(importance_type="split")
             # Only tag-missingness columns can depend on earlier arcs.
@@ -461,6 +467,7 @@ def save_applicability_json(
             "is_dummy": is_dummy,
             "feature_tags": feature_tags,
             "uses_arc_value": uses_arc_value,
+            "uses_arc_near_zero": uses_arc_near_zero,
             "uses_sic": uses_sic,
             "dependencies": dependencies,
         })
@@ -515,7 +522,10 @@ def save_applicability_json(
 
         model_text = None
         if not rule["is_dummy"]:
-            layout = (rule["feature_tags"], rule["uses_arc_value"], rule["uses_sic"])
+            layout = (
+                rule["feature_tags"], rule["uses_arc_value"],
+                rule["uses_arc_near_zero"], rule["uses_sic"],
+            )
             if shared_layout is None:
                 shared_layout = layout
             elif layout != shared_layout:
@@ -537,10 +547,13 @@ def save_applicability_json(
                 "is_dummy": rule["is_dummy"],
             })
 
-    feature_tags, uses_arc_value, uses_sic = shared_layout or ((), False, False)
+    feature_tags, uses_arc_value, uses_arc_near_zero, uses_sic = shared_layout or (
+        (), False, False, False
+    )
     payload = {
         "feature_tags": list(feature_tags),
         "uses_arc_value": uses_arc_value,
+        "uses_arc_near_zero": uses_arc_near_zero,
         "uses_sic": uses_sic,
         "rules": entries,
     }
