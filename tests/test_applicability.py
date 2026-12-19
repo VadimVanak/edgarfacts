@@ -151,3 +151,43 @@ class TestApplicability(TestCase):
         filled = result[result.is_computed]
         self.assertEqual(filled.adsh.tolist(), [201, 202, 203])
         self.assertEqual(filled.value.tolist(), [-0.75, 0.0, 0.75])
+
+
+class TestIntervalApplicability(TestCase):
+    def learn(self, rows):
+        from edgarfacts import learn_formula_applicability_v2
+
+        sub = pd.DataFrame(dict(adsh=range(20), version=2023, sic=1000))
+        facts = pd.DataFrame(rows, columns=["adsh", "tag", "start", "end", "value"])
+        formulas = pd.DataFrame([dict(version_from=2023, version_to=2023,
+                                      formula="Total-A-B", selected_tag="Total")])
+        return learn_formula_applicability_v2(
+            {"Total": 1, "A": 2, "B": 2}, facts, sub, ["Total", "A", "B"],
+            formulas_df=formulas,
+        )
+
+    def test_exact_intervals_for_labels_and_fills(self):
+        rows = []
+        for filing in range(20):
+            rows.extend([
+                (filing, "A", 1, 3, 5),
+                (filing, "Total", 1, 3, 5),
+                (filing, "B", 3, 3, 9),
+                (filing, "Total", 3, 3, 9),
+            ])
+        rows.extend([(0, "A", 1, 6, 2), (0, "B", 1, 6, 4),
+                     (0, "B", 4, 6, 7), (0, "A", 4, 9, 8),
+                     (1, "A", 1, 6, 0), (1, "B", None, 6, 100)])
+        diagnostics, figures, mask = self.learn(rows)
+        self.assertEqual(figures.index.names, ["adsh", "start", "end"])
+        self.assertTrue(mask.index.equals(figures.index))
+        self.assertEqual(diagnostics.loc[0, "n_train"], 30)
+        self.assertEqual(diagnostics.loc[0, "n_test"], 10)
+        self.assertEqual(figures.loc[mask["Total"], "Total"].to_dict(), {
+            (0, 1, 6): 6, (0, 4, 6): 7, (0, 4, 9): 8, (1, 1, 6): 0,
+        })
+        self.assertEqual(figures.loc[(0, 3, 3), "Total"], 9)
+
+    def test_conflicting_values_within_interval(self):
+        with self.assertRaisesRegex(ValueError, "conflicting figures"):
+            self.learn([(0, "A", 1, 3, 5), (0, "A", 1, 3, 6)])

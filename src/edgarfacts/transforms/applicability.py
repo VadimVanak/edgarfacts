@@ -42,6 +42,75 @@ def learn_formula_applicability(
     Pass the tag-depth mapping as formula_ranges and the versioned formula
     DataFrame as formulas_df. Both are returned by build_statement_formulas().
     """
+    return _learn_formula_applicability(
+        formula_ranges, df, sub, relevant_tags, by_interval=False,
+        formulas_df=formulas_df, min_true=min_true, min_test_accuracy=min_test_accuracy,
+        min_precision=min_precision, false_positive_weight=false_positive_weight,
+        test_size=test_size, rtol=rtol, atol=atol, n_estimators=n_estimators,
+        learning_rate=learning_rate, max_depth=max_depth, min_child_samples=min_child_samples,
+        random_state=random_state, n_jobs=n_jobs,
+    )
+
+
+def learn_formula_applicability_v2(
+    formula_ranges: dict[str, int],
+    df: pd.DataFrame,
+    sub: pd.DataFrame,
+    relevant_tags: list[str],
+    *,
+    formulas_df: pd.DataFrame,
+    min_true: int = 10,
+    min_test_accuracy: float = 0.90,
+    min_precision: float = 0.95,
+    false_positive_weight: float = 5.0,
+    test_size: float = 0.25,
+    rtol: float = 1e-5,
+    atol: float = 1e-4,
+    n_estimators: int = 100,
+    learning_rate: float = 0.1,
+    max_depth: int = 3,
+    min_child_samples: int = 20,
+    random_state: int = 0,
+    n_jobs: int = 1,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Learn rules from adsh, tag, start, end and value columns.
+
+    Return diagnostics, filled figures and a computed mask. The latter two
+    use an (adsh, start, end) MultiIndex. All intervals of a filing stay
+    together in the train/test split. Rows missing either date are excluded.
+    """
+    return _learn_formula_applicability(
+        formula_ranges, df, sub, relevant_tags, by_interval=True,
+        formulas_df=formulas_df, min_true=min_true, min_test_accuracy=min_test_accuracy,
+        min_precision=min_precision, false_positive_weight=false_positive_weight,
+        test_size=test_size, rtol=rtol, atol=atol, n_estimators=n_estimators,
+        learning_rate=learning_rate, max_depth=max_depth, min_child_samples=min_child_samples,
+        random_state=random_state, n_jobs=n_jobs,
+    )
+
+
+def _learn_formula_applicability(
+    formula_ranges: dict[str, int],
+    df: pd.DataFrame,
+    sub: pd.DataFrame,
+    relevant_tags: list[str],
+    *,
+    by_interval: bool,
+    formulas_df: pd.DataFrame,
+    min_true: int = 10,
+    min_test_accuracy: float = 0.90,
+    min_precision: float = 0.95,
+    false_positive_weight: float = 5.0,
+    test_size: float = 0.25,
+    rtol: float = 1e-5,
+    atol: float = 1e-4,
+    n_estimators: int = 100,
+    learning_rate: float = 0.1,
+    max_depth: int = 3,
+    min_child_samples: int = 20,
+    random_state: int = 0,
+    n_jobs: int = 1,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     from lightgbm import LGBMClassifier
     from sklearn.dummy import DummyClassifier
     from sklearn.model_selection import train_test_split
@@ -136,24 +205,29 @@ def learn_formula_applicability(
     filings = filings.set_index("adsh")
 
     needed_tags = sorted(formula_tags.union(feature_tags))
+    keys = ["adsh", "start", "end"] if by_interval else ["adsh"]
+    value_col = "value" if by_interval else "reported_figure"
+    eligible = df["adsh"].isin(filings.index)
+    if by_interval:
+        eligible &= df["start"].notna() & df["end"].notna()
+        index = pd.MultiIndex.from_frame(df.loc[eligible, keys].drop_duplicates())
+    else:
+        index = filings.index
+
     facts = (
-        df.loc[
-            df["adsh"].isin(filings.index) & df["tag"].isin(needed_tags),
-            ["adsh", "tag", "reported_figure"],
-        ]
-        .dropna(subset=["reported_figure"])
+        df.loc[eligible & df["tag"].isin(needed_tags), [*keys, "tag", value_col]]
+        .dropna(subset=[value_col])
         .drop_duplicates()
     )
-
     formula_facts = facts.loc[facts["tag"].isin(formula_tags)]
-    if formula_facts.duplicated(["adsh", "tag"]).any():
-        raise ValueError("df has conflicting figures for the same (adsh, formula tag).")
+    if formula_facts.duplicated([*keys, "tag"]).any():
+        raise ValueError(f"df has conflicting figures for the same ({', '.join(keys)}, formula tag).")
 
     # Feature-only tags require presence, so their numeric value is irrelevant.
     figures = (
-        facts.drop_duplicates(["adsh", "tag"])
-        .pivot(index="adsh", columns="tag", values="reported_figure")
-        .reindex(index=filings.index, columns=needed_tags)
+        facts.drop_duplicates([*keys, "tag"])
+        .pivot(index=keys, columns="tag", values=value_col)
+        .reindex(index=index, columns=needed_tags)
         .astype(np.float64)
     )
 
@@ -167,6 +241,11 @@ def learn_formula_applicability(
     )
     is_train = np.zeros(len(filings), dtype=bool)
     is_train[train_rows] = True
+    if by_interval:
+        # Expand filing metadata only after assigning the train/test split.
+        accessions = figures.index.get_level_values("adsh")
+        is_train = is_train[filings.index.get_indexer(accessions)]
+        filings = filings.reindex(accessions)
 
     values = figures.to_numpy(copy=True)
     originally_reported = ~np.isnan(values)
