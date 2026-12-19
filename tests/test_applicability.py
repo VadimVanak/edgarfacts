@@ -154,7 +154,7 @@ class TestApplicability(TestCase):
 
 
 class TestIntervalApplicability(TestCase):
-    def learn(self, rows, **kwargs):
+    def learn(self, rows, extra_tags=(), **kwargs):
         from edgarfacts import learn_formula_applicability_v2
 
         sub = pd.DataFrame(dict(adsh=range(20), version=2023, sic=1000))
@@ -162,7 +162,7 @@ class TestIntervalApplicability(TestCase):
         formulas = pd.DataFrame([dict(version_from=2023, version_to=2023,
                                       formula="Total-A-B", selected_tag="Total")])
         return learn_formula_applicability_v2(
-            {"Total": 1, "A": 2, "B": 2}, facts, sub, ["Total", "A", "B"],
+            {"Total": 1, "A": 2, "B": 2}, facts, sub, ["Total", "A", "B", *extra_tags],
             formulas_df=formulas, **kwargs,
         )
 
@@ -181,8 +181,8 @@ class TestIntervalApplicability(TestCase):
         diagnostics, figures, mask = self.learn(rows)
         self.assertEqual(figures.index.names, ["adsh", "start", "end"])
         self.assertTrue(mask.index.equals(figures.index))
-        self.assertEqual(diagnostics.loc[0, "n_train"], 30)
-        self.assertEqual(diagnostics.loc[0, "n_test"], 10)
+        self.assertEqual(diagnostics.loc[0, "n_train"], 29)
+        self.assertEqual(diagnostics.loc[0, "n_test"], 11)
         self.assertEqual(figures.loc[mask["Total"], "Total"].to_dict(), {
             (0, 1, 6): 6, (0, 4, 6): 7, (0, 4, 9): 8, (1, 1, 6): 0,
         })
@@ -223,7 +223,7 @@ class TestIntervalApplicability(TestCase):
         expected = self.learn(rows)
         with TemporaryDirectory() as folder, self.assertLogs("edgarfacts") as logs:
             actual = self.learn(rows, scratch_dir=folder)
-            self.assertTrue(any("20 intervals x 3 tags" in msg for msg in logs.output))
+            self.assertTrue(any("20 intervals as synthetic accessions" in msg for msg in logs.output))
             for i in (1, 2):
                 pd.testing.assert_frame_equal(actual[i], expected[i])
             self.assertTrue(actual[2].loc[(19, 1, 3), "Total"])
@@ -236,3 +236,73 @@ class TestIntervalApplicability(TestCase):
             usage.return_value.free = 0
             with self.assertRaisesRegex(OSError, "GB free"):
                 self.learn([(0, "A", 1, 3, 5)], scratch_dir=".")
+
+    def test_synthetic_accessions_match_direct_learning(self):
+        from edgarfacts import learn_formula_applicability_v2
+
+        sub = pd.DataFrame(dict(adsh=[90, 12], sic=[1234, 5678], version=[2023, 2022]))
+        facts = pd.DataFrame([
+            (12, "A", 1, 3, 4), (90, "A", 1, 3, 7), (12, "B", 1, 3, 8),
+            (12, "A", 3, 3, 11), (90, "B", 1, 3, 10),
+        ], columns=["adsh", "tag", "start", "end", "value"], index=[4, 6, 8, 1, 3])
+        synthetic = pd.DataFrame(dict(adsh=[0, 1, 0, 2, 1], tag=facts.tag.to_list(),
+                                      reported_figure=facts.value.to_list()))
+        metadata = pd.DataFrame(dict(adsh=[0, 1, 2], sic=[5678, 1234, 5678],
+                                     version=[2022, 2023, 2022]))
+        options = dict(formula_ranges={"A": 1, "B": 2}, relevant_tags=["A", "B"],
+                       formulas_df=pd.DataFrame([dict(version_from=2022, version_to=2022,
+                                                      formula="A-B", selected_tag="A")]),
+                       random_state=8, test_size=0.4)
+        expected = learn_formula_applicability(df=synthetic, sub=metadata, **options)
+        actual = learn_formula_applicability_v2(df=facts, sub=sub, **options)
+        pd.testing.assert_frame_equal(actual[0], expected[0])
+        for i in (1, 2):
+            self.assertEqual(list(actual[i].index), [(12, 1, 3), (90, 1, 3), (12, 3, 3)])
+            pd.testing.assert_frame_equal(actual[i].reset_index(drop=True),
+                                          expected[i].reset_index(drop=True))
+
+    def test_sparse_storage_matches_dense(self):
+        from unittest.mock import patch
+
+        rows = [(i, "A", 1, 3, i) for i in range(20)]
+        rows += [(i, "Total", 1, 3, i) for i in range(19)]
+        tags = [f"Extra{i}" for i in range(10)]
+        expected = self.learn(rows, extra_tags=tags)
+        with patch("edgarfacts.transforms.applicability._DENSE_LIMIT", 0):
+            with patch("shutil.disk_usage", side_effect=AssertionError):
+                actual = self.learn(rows, extra_tags=tags, scratch_dir=".")
+        for i in (1, 2):
+            pd.testing.assert_frame_equal(actual[i].sparse.to_dense(), expected[i])
+
+    def test_sparse_model_and_intermediate_fills_match_dense(self):
+        from unittest.mock import patch
+        from edgarfacts import learn_formula_applicability_v2
+
+        rows = []
+        for i in range(102):
+            rows.append((i, "Source", 1, 2, 5))
+            if i < 100:
+                rows.extend([(i, "Mid", 1, 2, 10 + i % 2), (i, "Total", 1, 2, 10 + i % 2)])
+        facts = pd.DataFrame(rows, columns=["adsh", "tag", "start", "end", "value"])
+        sub = pd.DataFrame(dict(adsh=range(102), version=2022, sic=[1000, 2000] * 51))
+        formulas = pd.DataFrame([
+            (2022, 2022, "Mid-2*Source", "Mid"),
+            (2022, 2022, "Total-Mid", "Total"),
+        ], columns=["version_from", "version_to", "formula", "selected_tag"])
+
+        def learn():
+            return learn_formula_applicability_v2(
+                {"Total": 1, "Mid": 2, "Source": 3}, facts, sub,
+                ["Total", "Mid", "Source", *[f"Extra{i}" for i in range(12)]],
+                formulas_df=formulas, min_child_samples=2,
+            )
+
+        expected = learn()
+        with patch("edgarfacts.transforms.applicability._DENSE_LIMIT", 0):
+            actual = learn()
+        pd.testing.assert_frame_equal(actual[0].drop(columns="model"),
+                                      expected[0].drop(columns="model"))
+        for i in (1, 2):
+            pd.testing.assert_frame_equal(actual[i].sparse.to_dense(), expected[i])
+        self.assertEqual(actual[1].loc[(100, 1, 2), "Total"], 10)
+        self.assertFalse(actual[2].loc[(101, 1, 2), "Total"])
