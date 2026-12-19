@@ -172,3 +172,15 @@ figures, submissions = build_base_figures_v2(
 Include the taxonomy `version` in `sub_df` and supply `sic` when available. Missing SIC stays missing. Each filing and date interval runs independently. The plan can use inputs outside `relevant_tags` and filters the output after completing all stages. Omit `relevant_tags` to retain all tags. Pass `applicability_plan=None` to skip formula computation.
 
 Newly trained LightGBM rules use the signed formula estimate (`arc_value`) and a Boolean `arc_near_zero` indicator (`abs(arc_value) < 1.0`) after the tag missingness indicators and before SIC. The estimate uses the source figures available at the start of the stage. The exported `uses_arc_value` and `uses_arc_near_zero` flags preserve this layout. Older plans still load with their original features. Retrain and export rules to use the new input.
+
+### Learn rules by reporting interval
+
+`learn_formula_applicability_v2` accepts facts with columns `adsh`, `tag`, `start`, `end`, and `value`. It returns diagnostics, filled figures, and a computed mask. The figures and mask use an `(adsh, start, end)` index. Rows missing either date are excluded. All intervals for a filing stay together in the train/test split.
+
+```python
+from edgarfacts import learn_formula_applicability_v2
+
+diagnostics, figures, computed = learn_formula_applicability_v2(
+    tag_depths, facts_df, sub_df, relevant_tags, formulas_df=formula_ranges
+)
+```
