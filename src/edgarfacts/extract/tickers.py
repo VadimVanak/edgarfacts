@@ -103,9 +103,10 @@ def read_tickers(
     fetcher: URLFetcher, logger: logging.Logger | None = None, sub: pd.DataFrame | None = None
 ) -> pd.DataFrame:
     """
-    Supplement ticker mappings from prior submissions or SEC ticker.txt.
+    Load SEC ticker.txt and supplement it with prior submissions and filings.
 
-    When supplied, sub provides all distinct nonmissing ticker and CIK pairs.
+    Keep distinct pairs from sub only when neither the CIK nor the ticker
+    (case-insensitive) occurs in ticker.txt.
     The optional logger reports missing CIKs and progress every ten CIKs.
 
     Notes
@@ -122,16 +123,17 @@ def read_tickers(
         - ticker (category)
         - cik (uint32)
     """
-    if sub is None:
-        with fetcher.fetch(_TICKER_URL) as resp:
-            tickers = pd.read_csv(
-                BytesIO(resp.read()), sep="\t", names=["ticker", "cik"]
-            )
-        tickers = tickers.dropna(subset=["ticker"]).drop_duplicates("cik", ignore_index=True)
-    else:
-        tickers = sub[["ticker", "cik"]].dropna().copy()
-        tickers["cik"] = tickers["cik"].astype(np.uint32)
-        tickers = tickers.drop_duplicates(ignore_index=True)
+    with fetcher.fetch(_TICKER_URL) as resp:
+        sec = pd.read_csv(BytesIO(resp.read()), sep="\t", names=["ticker", "cik"])
+    sec = sec.dropna(subset=["ticker", "cik"])
+    tickers = sec.drop_duplicates("cik", ignore_index=True)
+    if sub is not None:
+        prior = sub[["ticker", "cik"]].dropna().astype({"cik": np.uint32}).drop_duplicates()
+        # Reserve all SEC symbols, including aliases omitted by the one-CIK rule.
+        conflicts = prior["cik"].isin(sec["cik"]) | prior["ticker"].str.lower().isin(
+            sec["ticker"].str.lower()
+        )
+        tickers = pd.concat([tickers, prior.loc[~conflicts]], ignore_index=True)
 
     additions = _missing_tickers(fetcher, tickers, logger)
     if additions:

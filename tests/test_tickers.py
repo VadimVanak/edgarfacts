@@ -80,7 +80,7 @@ class TickerTests(TestCase):
         self.assertEqual(read_tickers(fetcher)["cik"].tolist(), [10])
         self.assertEqual(fetcher.fetch.call_count, 2)
 
-    def test_sub_replaces_download_and_preserves_distinct_pairs(self):
+    def test_sub_supplements_download_and_preserves_distinct_pairs(self):
         sub = pd.DataFrame({
             "cik": ["010", "010", "10", "20", None],
             "ticker": pd.Categorical(["a", "a", "b", None, "c"]),
@@ -88,14 +88,15 @@ class TickerTests(TestCase):
         original = sub.copy()
         fetcher = Mock(spec=URLFetcher)
         fetcher.fetch.side_effect = [
+            BytesIO(b"sec\t30\n"),
             BytesIO(HEADER + b"10|Known|10-K|2026-01-01|skip.txt\n"
                     b"20|New|10-Q|2026-01-01|new.txt\n"),
             BytesIO(b"<FILENAME>NEW-2026.htm"),
         ]
         result = read_tickers(fetcher, sub=sub)
-        self.assertEqual(fetcher.fetch.call_args_list, [call(MASTER), call(ARCHIVES + "new.txt")])
+        self.assertEqual(fetcher.fetch.call_args_list, [call(TICKERS), call(MASTER), call(ARCHIVES + "new.txt")])
         self.assertEqual(list(result.itertuples(index=False, name=None)),
-                         [("a", 10), ("b", 10), ("new", 20)])
+                         [("sec", 30), ("a", 10), ("b", 10), ("new", 20)])
         pd.testing.assert_frame_equal(sub, original)
 
     def test_progress_counts_distinct_ciks_including_failed_lookups(self):
@@ -104,7 +105,7 @@ class TickerTests(TestCase):
             f"{i}|Company|10-K|2026-01-01|{i}.txt\n".encode() for i in range(1, 22)
         )
         fetcher = Mock(spec=URLFetcher)
-        fetcher.fetch.side_effect = [BytesIO(index)] + [BytesIO(b"") for _ in range(22)]
+        fetcher.fetch.side_effect = [BytesIO(b""), BytesIO(index)] + [BytesIO(b"") for _ in range(22)]
         with self.assertLogs("ticker-test", level="INFO") as logs:
             result = read_tickers(fetcher, logger=logging.getLogger("ticker-test"),
                                   sub=pd.DataFrame(columns=["ticker", "cik"]))
@@ -114,3 +115,18 @@ class TickerTests(TestCase):
             "Processed 10 of 21 CIKs",
             "Processed 20 of 21 CIKs",
         ])
+
+    def test_sec_wins_on_cik_and_case_insensitive_symbol_conflicts(self):
+        sub = pd.DataFrame({
+            "cik": ["0010", "20", "30", "40", "50"],
+            "ticker": ["stale", "SEC", "alias", "keep", "same"],
+        })
+        fetcher = Mock(spec=URLFetcher)
+        fetcher.fetch.side_effect = [
+            BytesIO(b"sec\t10\nalias\t10\nsame\t50\n"),
+            BytesIO(HEADER + b"20|Reassigned|10-Q|2026-01-01|new.txt\n"),
+            BytesIO(b"<FILENAME>fresh-2026.htm"),
+        ]
+        result = read_tickers(fetcher, sub=sub)
+        self.assertEqual(list(result.itertuples(index=False, name=None)),
+                         [("sec", 10), ("same", 50), ("keep", 40), ("fresh", 20)])
