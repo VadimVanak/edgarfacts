@@ -39,6 +39,18 @@ class QuarterlyFiguresTests(unittest.TestCase):
             (4, "B", Q3, "2023-10-15"),
         )
 
+    def test_infer_quarter_across_cik_change(self):
+        sub = submissions(
+            (1, "xom", Q1, Q1), (2, "xom", Q2, Q2), (3, "xom", Q3, Q3)
+        ).assign(cik=[34088, 34088, 2115436])
+        figures, _ = build(sub, [
+            (2, "Revenue", Q2_START, Q2, 40), (3, "Revenue", Q2_START, Q3, 100)
+        ])
+        quarter = figures.loc[figures["adsh"] == 3]
+        self.assertEqual(quarter["start"].item(), pd.Timestamp(Q3_START))
+        self.assertEqual(quarter["value"].item(), 60)
+        self.assertEqual(quarter["is_computed"].item(), 1)
+
     def test_invalid_fact_dates_are_ignored(self):
         valid = [(3, "Revenue", Q2_START, Q3, 100), (2, "Revenue", Q2_START, Q2, 40)]
         expected, expected_sub = build(self.sub, valid)

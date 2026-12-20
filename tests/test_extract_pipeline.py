@@ -80,6 +80,32 @@ class ExtractTickerListTests(unittest.TestCase):
                 self.assertEqual(set(sub.loc[sub["adsh"].isin(df["adsh"]), "cik"]), set(ciks))
                 pd.testing.assert_frame_equal(fallback.call_args.args[3], sub)
 
+    def test_shared_ticker_full_and_delta(self):
+        tickers = self.tickers.assign(ticker=["xom", "xom", "other"])
+        selected = self.submissions.iloc[:2]
+        facts = self.facts.iloc[:2]
+        fetcher = Mock()
+        fetcher.fetch.return_value = None
+        with (
+            patch.object(pipeline, "read_tickers", return_value=tickers),
+            patch.object(pipeline, "read_periods", return_value=self.periods),
+            patch.object(pipeline, "read_tags", return_value=np.array(["Revenue"])),
+            patch.object(pipeline, "load_facts", return_value=facts) as load,
+            patch.object(pipeline, "read_submissions_parallel", return_value=selected),
+            patch.object(pipeline, "read_submissions_2", return_value=selected.drop(columns="version")) as bulk,
+            patch.object(pipeline, "read_missing_figures_2", return_value=facts),
+            patch.object(pipeline, "read_missing_figures", return_value=facts.iloc[1:]),
+        ):
+            _, full = extract_submissions_and_facts(Mock(), ticker_list=["XOM"])
+            np.testing.assert_array_equal(load.call_args.args[0], [1, 2])
+            previous = full.loc[full["cik"] == 1]
+            _, delta = extract_submissions_and_facts_delta(
+                fetcher, Mock(), facts.iloc[:1], previous, ticker_list=["XOM"]
+            )
+            np.testing.assert_array_equal(bulk.call_args.args[0], [1, 2])
+        for sub in (full, delta):
+            self.assertCountEqual(zip(sub["ticker"], sub["cik"]), [("xom", 1), ("xom", 2)])
+
     def test_full_deduplicates_facts_after_fallback_and_keeps_shared_accessions(self):
         submissions = self.submissions.iloc[[0, 0, 1]].assign(adsh=101)
         bulk = submissions.drop(columns="version")
