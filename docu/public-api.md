@@ -16,6 +16,11 @@ Specifically, these names are exported by `src/edgarfacts/__init__.py`:
 * `build_base_figures_v2`
 * `transform_and_pivot_figures`
 * `check_pivot_figures`
+* `build_statement_formulas`
+* `learn_formula_applicability`
+* `learn_formula_applicability_v2`
+* `save_applicability_json`
+* `load_applicability_json`
 
 ---
 
@@ -31,6 +36,11 @@ from edgarfacts import (
     build_base_figures_v2,
     transform_and_pivot_figures,
     check_pivot_figures,
+    build_statement_formulas,
+    learn_formula_applicability,
+    learn_formula_applicability_v2,
+    save_applicability_json,
+    load_applicability_json,
 )
 ```
 
@@ -48,7 +58,7 @@ def get_logger(
     fmt: str = "%(message)s",
     datefmt: str | None = None,
     propagate: bool = False,
-) -> logging.Logger
+) -> logging.Logger: ...
 ```
 
 Creates and returns a configured `logging.Logger`.
@@ -74,7 +84,7 @@ logger.info("Pipeline started")
 **Source module:** `edgarfacts.extract.pipeline`
 
 ```python
-def extract_submissions_and_facts(logger, ticker_list=None, prev_df=None, prev_sub=None)
+def extract_submissions_and_facts(logger, ticker_list=None, prev_df=None, prev_sub=None): ...
 ```
 
 Main extraction entry point. Downloads/parses SEC EDGAR sources and returns the two core datasets.
@@ -100,7 +110,16 @@ Tuple `(df, sub)`:
 
 ### Notes
 
-* Internally creates a `URLFetcher`.
+* Both modes read the SEC [ticker list](https://www.sec.gov/include/ticker.txt).
+  Incremental runs also retain distinct ticker and CIK pairs from `prev_sub`
+  for CIKs absent from that list. The first SEC mapping wins for each listed CIK.
+* For unknown CIKs in the [master index](https://www.sec.gov/Archives/edgar/full-index/master.idx),
+  extraction tries 10-Q, 10-K and amended filings until it finds a valid
+  `dei:TradingSymbol` or filing filename prefix. The latter is a heuristic.
+  The logger reports the candidate count, progress every ten CIKs, newly
+  discovered CIKs sharing a known symbol and any unresolved CIKs.
+* Selecting one ticker includes all matching CIKs. Multiple submissions can
+  share an accession number (`adsh`). Facts are deduplicated on all five fact columns.
 * Both modes supplement missing submission metadata from the packaged
   `extra_sub.csv`. The ticker filter applies to these additions even when a
   symbol is absent from the current SEC ticker list. Existing accession
@@ -116,7 +135,7 @@ Tuple `(df, sub)`:
 **Source module:** `edgarfacts.validation.checks`
 
 ```python
-def check_submissions_and_facts(logger, df: pd.DataFrame, sub: pd.DataFrame) -> None
+def check_submissions_and_facts(logger, df: pd.DataFrame, sub: pd.DataFrame) -> None: ...
 ```
 
 Runs the package’s production integrity checks on extracted raw data.
@@ -139,7 +158,7 @@ Runs the package’s production integrity checks on extracted raw data.
 **Source module:** `edgarfacts.validation.checks`
 
 ```python
-def check_build_base_figures_selected_results(df: pd.DataFrame, sub: pd.DataFrame) -> None
+def check_build_base_figures_selected_results(df: pd.DataFrame, sub: pd.DataFrame) -> None: ...
 ```
 
 Deterministic validation for outputs of `build_base_figures`.
@@ -177,7 +196,7 @@ def build_base_figures(
     outlier_workers: int | None = None,
     use_process_pool: bool = True,
     apply_arcs: bool = True,
-) -> tuple[pd.DataFrame, pd.DataFrame]
+) -> tuple[pd.DataFrame, pd.DataFrame]: ...
 ```
 
 Builds the canonical base figures table from raw facts and enriches submissions with inferred reporting windows.
@@ -246,13 +265,16 @@ Submissions plus inferred reporting windows:
 
 ```python
 figures_df, sub_enriched_df = build_base_figures_v2(
-    logger, facts_df, sub_df, outlier_df, relevant_tags=None, arcs_df=None,
+    logger, facts_df, sub_df, outlier_df, relevant_tags=None, applicability_plan=None,
     shares_outstanding_tag="EntityCommonStockSharesOutstanding",
+    arcs_df=None, min_prediction_probability=0.5,
+    conditional_min_prediction_probability=None,
 )
 ```
 
 Use the inputs described for `build_base_figures` and include `ticker` in `sub_df`.
-V2 copies missing facts to amendments and removes contradictory duplicates.
+V2 discards facts unless `1900-01-01 <= start <= end < 2101-01-01`.
+It copies missing facts to amendments and removes contradictory duplicates.
 It then matches corrections on `adsh`, `tag`, `start`, and `end`.
 A numeric `true_value` replaces the fact's value, including zero.
 A matching `NaN` removes the fact. Supply one distinct `true_value` per key
@@ -263,6 +285,10 @@ Pass a list, NumPy array, or pandas Series as `relevant_tags` to select tags.
 `None` keeps all tags and an empty collection selects none.
 
 ### Quarter selection
+
+V2 groups filings by ticker across CIK changes. A prior CIK can therefore
+supply the earlier total for a quarter. Check shared symbols for unrelated
+issuers before relying on this continuity.
 
 For each ticker and distinct submission period, V2 counts duration facts ending
 on the period date or any of the six preceding days. It uses the most frequent
@@ -292,7 +318,38 @@ between previous totals.
 
 ### Optional formula arcs
 
-Omit `arcs_df` or pass `None` to skip formula arcs. Pass `arcs_df="built-in"`
+Leave both `applicability_plan` and `arcs_df` at `None` to skip arcs. Supply
+only one of them. The logger reports when computation starts and its progress.
+The last three parameters in the example above are keyword-only.
+
+#### Learned rules
+
+Pass the result of `load_applicability_json` as `applicability_plan`.
+V2 applies rules within each `(adsh, start, end)` after YTD subtraction.
+It filters `relevant_tags` **after** applying the plan so intermediate tags
+remain available. For shared accessions, V2 resolves `version` and `sic`
+independently. A field without a unique non-null value becomes missing.
+A missing version cannot match a version range. SIC may be missing.
+
+For a scored rule, let `p` be the predicted probability, `T` be
+`min_prediction_probability` and `L` be `conditional_min_prediction_probability`.
+Both thresholds must satisfy `0 <= L <= T <= 1`. Omitting `L` sets it to `T`.
+
+| Rule | Probability | Result |
+| --- | --- | --- |
+| Standard | `p > T` | May supply later stages |
+| Standard | `L < p <= T` | Deferred fill |
+| Conditional | `p > L` | Deferred fill |
+| Either | `p <= L` | No fill |
+
+Rules that always predict applicability skip scoring. Conditional rules run
+after the standard stages. Deferred fills only populate remaining gaps and
+never supply another rule. With only `T` specified, conditional rules in the
+plan can still produce deferred fills.
+
+#### Explicit rules
+
+Pass `arcs_df="built-in"`
 to use the [packaged formulas](../src/edgarfacts/transforms/compute/arcs.csv)
 or supply a DataFrame with the same columns. Both modes use `sub_df["version"]`
 to select rules from `version_from` through `version_to`, inclusive.
@@ -318,7 +375,7 @@ An empty cell disables the rule. `[]` accepts any path. At least one source
 must have a value. Other missing sources count as zero. Computed values can
 supply subsequent formulas.
 
-With arcs enabled, V2 returns tags listed in `selected_tag` plus the latest
+With `arcs_df`, V2 returns tags listed in `selected_tag` plus the latest
 reported shares outstanding per filing.
 The earlier `relevant_tags` filter applies to inputs, so include any source
 tags needed by the formulas.
@@ -327,7 +384,15 @@ tags needed by the formulas.
 
 * `figures_df` has columns `adsh`, `tag`, `start`, `end`, `value`, and `is_computed`.
   Quarters inferred from YTD totals use the current total's `adsh`.
-  Both inferred quarters and formula results have `is_computed=True`.
+  `is_computed` is an `int8` with three possible values.
+
+  | Value | Meaning |
+  | --- | --- |
+  | 0 | Reported value, including supplied corrections |
+  | 1 | Quarter inferred from YTD totals or standard formula result |
+  | 2 | Deferred fill from a lower probability or conditional rule |
+
+  When arcs run, filing selection prefers 0 over 1 and 1 over 2.
   Instants have `start == end`.
 * `sub_enriched_df` retains input rows whose `adsh` appears in the figures.
   Its additional `start` column corresponds to the submission's own ticker and
@@ -348,7 +413,8 @@ def transform_and_pivot_figures(
     *,
     tol_days: int = 10,
     match_form_family: bool = True,
-) -> pd.DataFrame
+    logger=None,
+) -> pd.DataFrame: ...
 ```
 
 High-level transformation and pivot pipeline producing a wide, model-ready dataset.
@@ -357,6 +423,7 @@ High-level transformation and pivot pipeline producing a wide, model-ready datas
 
 * `figures`: base figures dataframe from `build_base_figures`
 * `submissions`: enriched submissions dataframe from `build_base_figures`
+* `logger` optionally receives progress messages via `.info()` or as a callable.
 * `tol_days`: tolerance window in days when matching prior-year or related filings
 * `match_form_family`: if `True`, prior-year matching prefers the same SEC form family, for example:
 
@@ -437,7 +504,7 @@ These intervals may be imputed when missing, using filing relationships establis
 **Source module:** `edgarfacts.validation.checks`
 
 ```python
-def check_pivot_figures(df: pd.DataFrame) -> None
+def check_pivot_figures(df: pd.DataFrame) -> None: ...
 ```
 
 Sanity-checks a pivoted figures dataframe using known reference values.
@@ -450,6 +517,122 @@ Sanity-checks a pivoted figures dataframe using known reference values.
 
 * Validates specific reference values from known filings.
 * Raises `AssertionError` if any expected value is missing or mismatched.
+
+---
+
+## 8) `build_statement_formulas()`
+
+```python
+statement_tags, formula_ranges, formulas_df = build_statement_formulas()
+```
+
+Downloads taxonomy calculation arcs for 2008–2025, excluding 2010. The
+returned NumPy array preserves source order and duplicate tags.
+`formula_ranges` maps each tag to its maximum depth. `formulas_df` contains
+`version_from`, `version_to` and `formula`. Pass both objects to a learner.
+The learner derives candidate arcs by solving a formula for a target tag.
+
+## 9) `learn_formula_applicability(...)` and `learn_formula_applicability_v2(...)`
+
+Choose the learner by the shape of the facts. Both have the same parameters.
+
+| Function | Required `df` columns | Unit of computation and train/test split |
+| --- | --- | --- |
+| `learn_formula_applicability` | `adsh`, `tag`, `reported_figure` | Filing (`adsh`) |
+| `learn_formula_applicability_v2` | `adsh`, `tag`, `start`, `end`, `value` | Interval (`adsh`, `start`, `end`) |
+
+V2 assigns a synthetic accession to each complete interval and calls the
+filing learner. Different intervals from one filing can land in different
+splits. Both learners require `sub` columns `adsh`, `version` and `sic`.
+Resolve conflicting version or SIC values per accession before training.
+Provide at least two eligible units and one value per formula tag per unit.
+
+```python
+applicability, filled_figures, computed_mask = learn_formula_applicability_v2(
+    formula_ranges, df, sub, relevant_tags,
+    formulas_df=formulas_df,
+    min_true=10, min_test_accuracy=0.9, min_precision=0.95,
+    min_prediction_probability=0.5,
+    conditional_min_test_accuracy=None, conditional_min_precision=None,
+    false_positive_weight=5.0, test_size=0.25, rtol=1e-5, atol=1e-4,
+    n_estimators=100, learning_rate=0.1, max_depth=3, min_child_samples=20,
+    random_state=0, n_jobs=1, scratch_dir=None,
+)
+```
+
+`formulas_df` is required. All arguments from `formulas_df` onward are
+keyword-only. Use a nonempty list of target names for `relevant_tags`.
+The learner checks only arcs and version ranges that can supply those tags
+directly or through later stages. It logs progress every 100 arcs.
+
+### Training and acceptance
+
+* The learner compares the computed value with a known target using `rtol`
+  and `atol`. It requires at least `min_true` positive training examples and
+  a nonempty test sample for the rule. `test_size` controls the held-out fraction.
+* LightGBM uses tag missingness with the target treated as present, the
+  computed value, `abs(computed_value) < 1.0` and SIC. `false_positive_weight`
+  weights the negative class. All-positive training samples use a constant
+  classifier. Scored predictions must exceed `min_prediction_probability`.
+* Standard acceptance requires both minimum test accuracy and minimum
+  precision. A rule that fails can qualify for conditional acceptance by
+  meeting both conditional thresholds. Each omitted threshold inherits its
+  standard counterpart. Leaving both unset disables conditional acceptance.
+
+### Returns
+
+1. `applicability` contains per-arc diagnostics, models, test metrics,
+   `accepted`, `conditionally_accepted`, `status` and `n_filled`.
+2. `filled_figures` contains values by tag, including standard fills.
+   Conditional rules never fill training data.
+3. `computed_mask` is a boolean table marking those fills.
+
+The last two tables use the unit in the table above as their index. V2
+restores the original interval labels. Large sparse results use pandas
+sparse columns. For dense results, `scratch_dir` can back the tables with
+temporary files when enough disk space is available.
+
+## 10) `save_applicability_json(...)` and `load_applicability_json(...)`
+
+```python
+count = save_applicability_json(applicability, relevant_tags, filename)
+plan = load_applicability_json(filename)
+```
+
+Supply the diagnostics dataframe, target list and a filename (`str` or
+`Path`). Saving retains rules needed for the requested tags, including
+dependencies, and returns the combined entry count for `rules` and
+`conditional_rules`. The export includes model features and the training
+probability threshold. All rows must use the same threshold.
+
+Load a trusted export to compile an `ApplicabilityPlan`. The builder uses
+its own probability arguments, so pass the training threshold explicitly
+to reproduce a nondefault cutoff.
+
+### Example from extracted facts to quarterly figures
+
+This example assumes `facts_df` and `sub_df` from extraction have consistent
+training metadata and unambiguous formula values. It supplies no corrections.
+
+```python
+import pandas as pd
+import edgarfacts as ef
+
+targets = ["Assets"]
+_, depths, formulas = ef.build_statement_formulas()
+diagnostics, _, _ = ef.learn_formula_applicability_v2(
+    depths, facts_df, sub_df, targets, formulas_df=formulas,
+    conditional_min_test_accuracy=0.85, conditional_min_precision=0.90,
+)
+ef.save_applicability_json(diagnostics, targets, "assets.json")
+plan = ef.load_applicability_json("assets.json")
+corrections = pd.DataFrame(columns=["adsh", "tag", "start", "end", "true_value"])
+quarters, filings = ef.build_base_figures_v2(
+    ef.get_logger(), facts_df, sub_df, corrections,
+    relevant_tags=targets, applicability_plan=plan,
+    conditional_min_prediction_probability=0.4,
+)
+```
 
 ---
 
