@@ -327,12 +327,12 @@ def _compute_tag_depths(
 
 
 def build_statement_formulas() -> tuple[np.ndarray, dict[str, int], pd.DataFrame]:
-    """Download 2008–2025 taxonomy arcs (excluding 2010) and summarize formulas.
+    """Download 2008–2026 taxonomy arcs (excluding 2010) and summarize formulas.
 
     Return statement tags in source order including duplicates, maximum depths
     by tag, and a DataFrame with version_from, version_to and formula columns.
     """
-    arcs = read_taxonomy_arcs_many([2008, 2009, *range(2011, 2026)])
+    arcs = read_taxonomy_arcs_many([2008, 2009, *range(2011, 2027)])
     statements = _statement_definitions()
     relevant_tags = np.array([
         line.replace("-", "").strip()
