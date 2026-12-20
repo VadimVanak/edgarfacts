@@ -1,0 +1,80 @@
+from io import BytesIO
+from unittest import TestCase
+from unittest.mock import Mock, call
+
+import pandas as pd
+
+from edgarfacts.extract.tickers import _filing_symbol, read_tickers
+from edgarfacts.fetching import URLFetcher
+
+
+TICKERS = "https://www.sec.gov/include/ticker.txt"
+ARCHIVES = "https://www.sec.gov/Archives/"
+MASTER = ARCHIVES + "edgar/full-index/master.idx"
+HEADER = (
+    b"Description: Master Index\r\n\r\n"
+    b"CIK|Company Name|Form Type|Date Filed|Filename\r\n"
+    b"-------------------------\r\n"
+)
+
+
+class TickerTests(TestCase):
+    def test_supplement_missing_companies_in_index_order(self):
+        index = HEADER + (
+            b"00010|Known|10-K|2026-03-01|known.txt\r\n"
+            b"20|Other|8-K|2026-03-01|ignored.txt\r\n"
+            b"20|Caf\xe9|10-Q|2026-03-01|edgar/data/20/a.txt\r\n"
+            b"30|Three|10-K|2026-03-01|b.txt\r\n"
+            b"20|Two|10-Q/A|2026-03-02|c.txt\r\n"
+            b"30|Three|10-K/A|2026-03-02|skip.txt\r\n"
+            b"40|Four|10-K/A|2026-03-02|d.txt\r\n"
+            b"50|Five|10-K|2026-03-02|e.txt\r\n"
+            b"50|Five|10-Q|2026-03-03|f.txt\r\n"
+            b"60|Six|10-Q|2026-03-04|g.txt\r\n"
+            b"60|Six|10-K|2026-03-05|skip-duplicate.txt\r\n"
+            b"70|Seven|10-Q|2026-03-04|h.txt\r\n"
+        )
+        fetcher = Mock(spec=URLFetcher)
+        fetcher.fetch.side_effect = [
+            BytesIO(b"old\t10\nalias\t10\n"), BytesIO(index),
+            BytesIO(b"no symbol"),
+            BytesIO(b'<FILENAME>wrong-2026.htm\n<ix:nonNumeric contextRef="c-2" '
+                    b'name="dei:TradingSymbol" id="f-16">XOM</ix:nonNumeric>'),
+            BytesIO(b'<ix name="dei:TradingSymbol">A.B</ix>\n<FILENAME>Ab123-2026.htm'),
+            BytesIO(b"<FILENAME>Q-2026.htm"),
+            OSError("unavailable"), BytesIO(b"<FILENAME>retry-1.txt"),
+            BytesIO(b"<FILENAME>XoM-duplicate.txt"), BytesIO(b"<FILENAME>123-invalid.txt"),
+        ]
+        with self.assertLogs("edgarfacts.extract.tickers", level="WARNING"):
+            result = read_tickers(fetcher)
+        expected = pd.DataFrame({
+            "ticker": pd.Categorical(["old", "xom", "ab123", "q", "retry"]),
+            "cik": pd.Series([10, 30, 20, 40, 50], dtype="uint32"),
+        })
+        pd.testing.assert_frame_equal(result, expected)
+        files = ["edgar/data/20/a.txt", "b.txt", "c.txt", "d.txt",
+                 "e.txt", "f.txt", "g.txt", "h.txt"]
+        self.assertEqual(fetcher.fetch.call_args_list,
+                         [call(TICKERS), call(MASTER)] + [call(ARCHIVES + f) for f in files])
+
+    def test_reject_invalid_tickers_and_imprecise_filename_markers(self):
+        for symbol in (b"", b"12A", b"ABCDEF", b"A.B", b"A_B", b"A ", b"\xc3\x89"):
+            with self.subTest(symbol=symbol):
+                self.assertIsNone(_filing_symbol(b'dei:TradingSymbol">' + symbol + b"<"))
+                self.assertIsNone(_filing_symbol(b"<FILENAME>" + symbol + b"-doc.htm"))
+        self.assertIsNone(_filing_symbol(b"<filename>abc-1\n<FILENAME>abc.htm"))
+
+    def test_unavailable_index_preserves_primary_mapping(self):
+        fetcher = Mock(spec=URLFetcher)
+        fetcher.fetch.side_effect = [BytesIO(b"old\t10\n"), OSError("index unavailable")]
+        with self.assertLogs("edgarfacts.extract.tickers", level="WARNING"):
+            result = read_tickers(fetcher)
+        self.assertEqual(result.to_dict("records"), [{"ticker": "old", "cik": 10}])
+
+    def test_missing_separator_does_not_trigger_filing_fetches(self):
+        fetcher = Mock(spec=URLFetcher)
+        fetcher.fetch.side_effect = [
+            BytesIO(b"old\t10\n"), BytesIO(b"header--\n20|Two|10-Q|2026-01-01|a.txt"),
+        ]
+        self.assertEqual(read_tickers(fetcher)["cik"].tolist(), [10])
+        self.assertEqual(fetcher.fetch.call_count, 2)
