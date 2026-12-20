@@ -122,15 +122,15 @@ def _select_tickers(rows: pd.DataFrame, ticker_list: Optional[list[str]]) -> pd.
     return rows[rows["ticker"].str.lower().isin(requested)]
 
 
-def _read_selected_tickers(fetcher: URLFetcher, ticker_list: Optional[list[str]]) -> pd.DataFrame:
-    if ticker_list is None:
-        return read_tickers(fetcher)
-    if not isinstance(ticker_list, list):
-        raise TypeError("ticker_list must be a list of ticker symbols or None")
-    if not ticker_list:
-        return pd.DataFrame(columns=["ticker", "cik"])
-
-    return _select_tickers(read_tickers(fetcher), ticker_list)
+def _read_selected_tickers(
+    fetcher: URLFetcher, ticker_list: Optional[list[str]], *, logger=None, sub=None
+) -> pd.DataFrame:
+    if ticker_list is not None:
+        if not isinstance(ticker_list, list):
+            raise TypeError("ticker_list must be a list of ticker symbols or None")
+        if not ticker_list:
+            return pd.DataFrame(columns=["ticker", "cik"])
+    return _select_tickers(read_tickers(fetcher, logger=logger, sub=sub), ticker_list)
 
 
 def _finalize_submissions(sub: pd.DataFrame, ticker_list: Optional[list[str]]) -> pd.DataFrame:
@@ -166,7 +166,7 @@ def extract_submissions_and_facts_internal(
     fetcher: URLFetcher, logger, ticker_list: Optional[list[str]] = None
 ):
     # 1) Tickers
-    tickers = _read_selected_tickers(fetcher, ticker_list)
+    tickers = _read_selected_tickers(fetcher, ticker_list, logger=logger)
     logger.info(f"{len(tickers)} tickers loaded")
     if ticker_list is not None and tickers.empty:
         # The bulk readers cannot concatenate an empty collection of filings.
@@ -250,7 +250,7 @@ def extract_submissions_and_facts_delta(
     prev_sub = prev_sub.copy()
 
     # 1) Tickers
-    tickers = _read_selected_tickers(fetcher, ticker_list)
+    tickers = _read_selected_tickers(fetcher, ticker_list, logger=logger, sub=prev_sub)
     logger.info(f"{len(tickers)} tickers loaded")
     if ticker_list is not None and tickers.empty:
         sub = _finalize_submissions(prev_sub, ticker_list) if ticker_list else prev_sub

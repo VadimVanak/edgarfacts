@@ -229,15 +229,18 @@ class ExtractTickerListTests(unittest.TestCase):
     def test_delta_limits_new_filings_and_preserves_history(self):
         previous = self.submissions.iloc[:1].drop(columns="file").assign(ticker="msft")
         bulk_rows = self.submissions.iloc[:0].drop(columns="version")
+        logger = Mock()
         with (
-            patch.object(pipeline, "read_tickers", return_value=self.tickers),
+            patch.object(pipeline, "read_tickers", return_value=self.tickers) as read,
             patch.object(pipeline, "read_tags", return_value=np.array(["Revenue"])),
             patch.object(pipeline, "read_submissions_2", return_value=bulk_rows) as bulk,
         ):
             df, sub = extract_submissions_and_facts(
-                Mock(), ticker_list=["TSLA"], prev_df=self.facts.iloc[:1], prev_sub=previous
+                logger, ticker_list=["TSLA"], prev_df=self.facts.iloc[:1], prev_sub=previous
             )
 
+        self.assertIs(read.call_args.kwargs["logger"], logger)
+        pd.testing.assert_frame_equal(read.call_args.kwargs["sub"], previous)
         np.testing.assert_array_equal(bulk.call_args.args[0], [3])
         self.assertEqual(df["adsh"].tolist(), [101])
         self.assertEqual(sub["ticker"].tolist(), ["msft"])
