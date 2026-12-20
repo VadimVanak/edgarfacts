@@ -35,23 +35,27 @@ def _filing_symbol(filing: bytes) -> str | None:
     return match.group(1).decode("ascii").lower() if match else None
 
 
-def _missing_tickers(fetcher: URLFetcher, tickers: pd.DataFrame) -> list[tuple[str, int]]:
+def _missing_tickers(
+    fetcher: URLFetcher, tickers: pd.DataFrame, logger: logging.Logger | None = None
+) -> list[tuple[str, int]]:
     """Try eligible filings in master-index order until each missing CIK resolves."""
     known_ciks = set(tickers["cik"])
-    known_symbols = set(tickers["ticker"].str.lower())
+    known_symbols = {str(symbol).lower() for symbol in tickers["ticker"]}
+    warnings = logger if logger is not None else logging.getLogger(__name__)
     try:
         with fetcher.fetch(_MASTER_INDEX) as response:
             # Only ASCII fields are needed. Company names may contain non-UTF8 bytes.
             lines = StringIO(response.read().decode("latin-1"))
     except (OSError, HTTPException) as exc:
-        logging.getLogger(__name__).warning("Could not retrieve SEC master index: %s", exc)
+        warnings.warning("Could not retrieve SEC master index: %s", exc)
         return []
 
     for line in lines:
         if re.fullmatch(r"-+", line.strip()):
             break
 
-    additions = []
+    candidates = []
+    last_position = {}
     for row in csv.reader(lines, delimiter="|", quoting=csv.QUOTE_NONE):
         if len(row) != 5 or row[2].strip() not in _FORMS:
             continue
@@ -61,24 +65,48 @@ def _missing_tickers(fetcher: URLFetcher, tickers: pd.DataFrame) -> list[tuple[s
         cik = int(cik_text)
         if cik in known_ciks:
             continue
+        last_position[cik] = len(candidates)
+        candidates.append((cik, filename))
+
+    total = len(last_position)
+    if logger is not None:
+        logger.info("Found %d CIKs without known tickers", total)
+
+    # Preserve index order even if filings for different CIKs are interleaved.
+    additions = []
+    completed = 0
+    for position, (cik, filename) in enumerate(candidates):
+        if cik in known_ciks:
+            continue
         try:
             with fetcher.fetch(_ARCHIVES + filename) as response:
                 symbol = _filing_symbol(response.read())
         except (OSError, HTTPException) as exc:
-            logging.getLogger(__name__).warning("Could not retrieve %s: %s", filename, exc)
+            warnings.warning("Could not retrieve %s: %s", filename, exc)
+            symbol = None
+
+        if symbol is not None:
+            known_ciks.add(cik)
+            if symbol not in known_symbols:
+                additions.append((symbol, cik))
+                known_symbols.add(symbol)
+        elif position != last_position[cik]:
             continue
-        if symbol is None:
-            continue
-        known_ciks.add(cik)
-        if symbol not in known_symbols:
-            additions.append((symbol, cik))
-            known_symbols.add(symbol)
+
+        completed += 1
+        if logger is not None and completed % 10 == 0:
+            logger.info("Processed %d of %d CIKs", completed, total)
     return additions
 
 
-def read_tickers(fetcher: URLFetcher) -> pd.DataFrame:
+def read_tickers(
+    fetcher: URLFetcher, logger: logging.Logger | None = None, sub: pd.DataFrame | None = None
+) -> pd.DataFrame:
     """
-    Download and return the ticker-to-CIK mapping from sec.gov.
+    Supplement ticker mappings from prior submissions or SEC ticker.txt.
+
+    When supplied, sub provides all distinct nonmissing ticker and CIK pairs.
+    The optional logger reports missing CIKs and progress every ten CIKs.
 
     Notes
     -----
@@ -94,21 +122,18 @@ def read_tickers(fetcher: URLFetcher) -> pd.DataFrame:
         - ticker (category)
         - cik (uint32)
     """
-    with fetcher.fetch(_TICKER_URL) as resp:
-        tickers = pd.read_csv(
-            BytesIO(resp.read()),
-            sep="\t",
-            names=["ticker", "cik"],
-        )
+    if sub is None:
+        with fetcher.fetch(_TICKER_URL) as resp:
+            tickers = pd.read_csv(
+                BytesIO(resp.read()), sep="\t", names=["ticker", "cik"]
+            )
+        tickers = tickers.dropna(subset=["ticker"]).drop_duplicates("cik", ignore_index=True)
+    else:
+        tickers = sub[["ticker", "cik"]].dropna().copy()
+        tickers["cik"] = tickers["cik"].astype(np.uint32)
+        tickers = tickers.drop_duplicates(ignore_index=True)
 
-    # Drop missing tickers and ensure unique CIKs
-    tickers = (
-        tickers[tickers["ticker"].notnull()]
-        .drop_duplicates(subset="cik")
-        .reset_index(drop=True)
-    )
-
-    additions = _missing_tickers(fetcher, tickers)
+    additions = _missing_tickers(fetcher, tickers, logger)
     if additions:
         extra = pd.DataFrame(additions, columns=["ticker", "cik"])
         tickers = pd.concat([tickers, extra], ignore_index=True)
