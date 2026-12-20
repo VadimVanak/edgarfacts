@@ -87,9 +87,10 @@ def _missing_tickers(
 
         if symbol is not None:
             known_ciks.add(cik)
-            if symbol not in known_symbols:
-                additions.append((symbol, cik))
-                known_symbols.add(symbol)
+            if logger is not None and symbol in known_symbols:
+                logger.info("Found additional CIK %d for ticker %s", cik, symbol)
+            additions.append((symbol, cik))
+            known_symbols.add(symbol)
         elif position != last_position[cik]:
             continue
 
@@ -110,8 +111,8 @@ def read_tickers(
     """
     Load SEC ticker.txt and supplement it with prior submissions and filings.
 
-    Keep distinct pairs from sub only when neither the CIK nor the ticker
-    (case-insensitive) occurs in ticker.txt.
+    Keep distinct pairs from sub for CIKs absent from ticker.txt.
+    Multiple CIKs may share a ticker. Newly discovered shared tickers are logged.
     The optional logger reports missing CIKs and progress every ten CIKs, and unresolved CIKs.
 
     Notes
@@ -134,10 +135,7 @@ def read_tickers(
     tickers = sec.drop_duplicates("cik", ignore_index=True)
     if sub is not None:
         prior = sub[["ticker", "cik"]].dropna().astype({"cik": np.uint32}).drop_duplicates()
-        # Reserve all SEC symbols, including aliases omitted by the one-CIK rule.
-        conflicts = prior["cik"].isin(sec["cik"]) | prior["ticker"].str.lower().isin(
-            sec["ticker"].str.lower()
-        )
+        conflicts = prior["cik"].isin(sec["cik"])
         tickers = pd.concat([tickers, prior.loc[~conflicts]], ignore_index=True)
 
     additions = _missing_tickers(fetcher, tickers, logger)

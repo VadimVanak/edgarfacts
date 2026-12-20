@@ -49,8 +49,8 @@ class TickerTests(TestCase):
         with self.assertLogs("edgarfacts.extract.tickers", level="WARNING"):
             result = read_tickers(fetcher)
         expected = pd.DataFrame({
-            "ticker": pd.Categorical(["old", "xom", "ab123", "q", "retry"]),
-            "cik": pd.Series([10, 30, 20, 40, 50], dtype="uint32"),
+            "ticker": pd.Categorical(["old", "xom", "ab123", "q", "retry", "xom"]),
+            "cik": pd.Series([10, 30, 20, 40, 50, 60], dtype="uint32"),
         })
         pd.testing.assert_frame_equal(result, expected)
         files = ["edgar/data/20/a.txt", "b.txt", "c.txt", "d.txt",
@@ -117,7 +117,7 @@ class TickerTests(TestCase):
             f"No ticker found for 21 CIKs: {list(range(1, 22))}",
         ])
 
-    def test_sec_wins_on_cik_and_case_insensitive_symbol_conflicts(self):
+    def test_sec_wins_only_for_matching_ciks(self):
         sub = pd.DataFrame({
             "cik": ["0010", "20", "30", "40", "50"],
             "ticker": ["stale", "SEC", "alias", "keep", "same"],
@@ -126,11 +126,23 @@ class TickerTests(TestCase):
         fetcher.fetch.side_effect = [
             BytesIO(b"sec\t10\nalias\t10\nsame\t50\n"),
             BytesIO(HEADER + b"20|Reassigned|10-Q|2026-01-01|new.txt\n"),
-            BytesIO(b"<FILENAME>fresh-2026.htm"),
         ]
         result = read_tickers(fetcher, sub=sub)
         self.assertEqual(list(result.itertuples(index=False, name=None)),
-                         [("sec", 10), ("same", 50), ("keep", 40), ("fresh", 20)])
+                         [("sec", 10), ("same", 50), ("SEC", 20), ("alias", 30), ("keep", 40)])
+
+    def test_log_new_cik_for_existing_symbol(self):
+        fetcher = Mock(spec=URLFetcher)
+        fetcher.fetch.side_effect = [
+            BytesIO(b"xom\t34088\n"),
+            BytesIO(HEADER + b"2115436|New|10-Q|2026-01-01|new.txt\n"),
+            BytesIO(b'<ix name="dei:TradingSymbol">XOM</ix>'),
+        ]
+        logger = Mock()
+        result = read_tickers(fetcher, logger=logger)
+        self.assertEqual(list(result.itertuples(index=False, name=None)),
+                         [("xom", 34088), ("xom", 2115436)])
+        logger.info.assert_any_call("Found additional CIK %d for ticker %s", 2115436, "xom")
 
     def test_unresolved_summary_excludes_successful_retries(self):
         fetcher = Mock(spec=URLFetcher)
