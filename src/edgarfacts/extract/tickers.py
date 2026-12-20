@@ -96,6 +96,11 @@ def _missing_tickers(
         completed += 1
         if logger is not None and completed % 10 == 0:
             logger.info("Processed %d of %d CIKs", completed, total)
+
+    if logger is not None:
+        unresolved = sorted(last_position.keys() - known_ciks)
+        if unresolved:
+            logger.info("No ticker found for %d CIKs: %s", len(unresolved), unresolved)
     return additions
 
 
@@ -107,7 +112,7 @@ def read_tickers(
 
     Keep distinct pairs from sub only when neither the CIK nor the ticker
     (case-insensitive) occurs in ticker.txt.
-    The optional logger reports missing CIKs and progress every ten CIKs.
+    The optional logger reports missing CIKs and progress every ten CIKs, and unresolved CIKs.
 
     Notes
     -----

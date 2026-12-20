@@ -114,6 +114,7 @@ class TickerTests(TestCase):
             "Found 21 CIKs without known tickers",
             "Processed 10 of 21 CIKs",
             "Processed 20 of 21 CIKs",
+            f"No ticker found for 21 CIKs: {list(range(1, 22))}",
         ])
 
     def test_sec_wins_on_cik_and_case_insensitive_symbol_conflicts(self):
@@ -130,3 +131,20 @@ class TickerTests(TestCase):
         result = read_tickers(fetcher, sub=sub)
         self.assertEqual(list(result.itertuples(index=False, name=None)),
                          [("sec", 10), ("same", 50), ("keep", 40), ("fresh", 20)])
+
+    def test_unresolved_summary_excludes_successful_retries(self):
+        fetcher = Mock(spec=URLFetcher)
+        fetcher.fetch.side_effect = [
+            BytesIO(b"known\t10\n"),
+            BytesIO(HEADER + b"30|Three|10-Q|2026-03-01|a.txt\n"
+                    b"20|Two|10-Q|2026-03-01|b.txt\n"
+                    b"30|Three|10-Q/A|2026-03-02|c.txt\n"
+                    b"20|Two|10-Q/A|2026-03-02|d.txt\n"
+                    b"40|Four|10-K|2026-03-03|e.txt\n"),
+            BytesIO(b""), BytesIO(b""), BytesIO(b"<FILENAME>abc-1.htm"),
+            BytesIO(b""), OSError("unavailable"),
+        ]
+        logger = logging.getLogger("ticker-test")
+        with self.assertLogs(logger, level="INFO") as logs:
+            read_tickers(fetcher, logger=logger)
+        self.assertEqual(logs.records[-1].getMessage(), "No ticker found for 2 CIKs: [20, 40]")
