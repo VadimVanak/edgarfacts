@@ -40,7 +40,7 @@ def read_tags(fetcher: URLFetcher) -> np.ndarray:
     """
     tag_list = np.array([])
 
-    for year in range(2012, 2025):
+    for year in range(2012, 2026):
         suffix = "-01-31" if year < 2022 else ""
         zip_path = f"https://xbrl.fasb.org/us-gaap/{year}/us-gaap-{year}{suffix}.zip"
         xsd_path = f"us-gaap-{year}{suffix}/elts/us-gaap-{year}{suffix}.xsd"
