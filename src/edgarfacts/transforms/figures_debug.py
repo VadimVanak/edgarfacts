@@ -161,6 +161,7 @@ def build_base_figures_v2_debug(
     computed = _infer_quarters(facts, current, reported)
     del facts, current
     rows = pd.concat([reported, computed], ignore_index=True)
+    print(rows)
     del reported, computed
     columns = keys + ["value", "is_computed"]
     use_arcs = applicability_plan is not None or arcs_df is not None
