@@ -130,7 +130,6 @@ def build_base_figures_v2_debug(
     filings["accepted"] = pd.to_datetime(filings["accepted"])
     facts = facts.merge(filings.drop_duplicates(), on="adsh", how="inner")
     windows = _quarter_windows(filings, facts)
-    print(windows.to_csv())
     logger.info("Quarter windows computed")
 
     # Cover-page share counts can be dated after the reporting period.
@@ -162,7 +161,6 @@ def build_base_figures_v2_debug(
     computed = _infer_quarters(facts, current, reported)
     del facts, current
     rows = pd.concat([reported, computed], ignore_index=True)
-    print(rows[rows['tag'].eq("RevenueFromContractWithCustomerExcludingAssessedTax")].to_csv())
     del reported, computed
     columns = keys + ["value", "is_computed"]
     use_arcs = applicability_plan is not None or arcs_df is not None
