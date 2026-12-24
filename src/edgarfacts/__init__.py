@@ -30,6 +30,7 @@ from .transforms.applicability import (
     save_applicability_json,
 )
 from .transforms.figures import build_base_figures, build_base_figures_v2
+from .transforms.figures_debug import build_base_figures_v2_debug
 
 from .transforms.taxonomy.formulas import build_statement_formulas
 
@@ -48,6 +49,7 @@ __all__ = [
     "check_build_base_figures_selected_results",
     "build_base_figures",
     "build_base_figures_v2",
+    "build_base_figures_v2_debug",
     "transform_and_pivot_figures",
     "check_pivot_figures",
 ]

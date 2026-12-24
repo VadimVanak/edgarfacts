@@ -18,5 +18,6 @@ Public API:
 """
 
 from .figures import build_base_figures, build_base_figures_v2
+from .figures_debug import build_base_figures_v2_debug
 
-__all__ = ["build_base_figures", "build_base_figures_v2"]
+__all__ = ["build_base_figures", "build_base_figures_v2", "build_base_figures_v2_debug"]
