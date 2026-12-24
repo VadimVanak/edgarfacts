@@ -130,6 +130,7 @@ def build_base_figures_v2_debug(
     filings["accepted"] = pd.to_datetime(filings["accepted"])
     facts = facts.merge(filings.drop_duplicates(), on="adsh", how="inner")
     windows = _quarter_windows(filings, facts)
+    print(windows.to_csv())
     logger.info("Quarter windows computed")
 
     # Cover-page share counts can be dated after the reporting period.
