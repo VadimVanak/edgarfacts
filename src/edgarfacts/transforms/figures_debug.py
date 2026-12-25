@@ -45,9 +45,12 @@ def build_base_figures_v2_debug(
     arcs_df: Optional[Union[pd.DataFrame, str]] = None,
     min_prediction_probability: float = 0.5,
     conditional_min_prediction_probability: float | None = None,
+    report_tags: list[str] | None = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
     Temporary debug copy of build_base_figures_v2 with arc tracing.
+
+    report_tags limits printed targets only. None traces all arcs and [] traces none.
 
     Ignore facts with missing or invalid dates, dates outside 1900–2100,
     or a start after the end. Instants with equal dates remain valid.
@@ -67,6 +70,7 @@ def build_base_figures_v2_debug(
     For shares_outstanding_tag, keep the latest reported instant per adsh
     after input filtering, regardless of quarter windows or formula selection.
     """
+    targets = None if report_tags is None else set(report_tags)
     _prediction_floor(min_prediction_probability, conditional_min_prediction_probability)
     _ensure_facts_schema(facts_df)
     _ensure_sub_schema(sub_df)
@@ -166,7 +170,7 @@ def build_base_figures_v2_debug(
         rows = rows[columns].drop_duplicates(keys)
         if applicability_plan is not None:
             rows = _apply_applicability_plan_debug(
-                rows, sub_df, applicability_plan, logger=logger,
+                rows, sub_df, applicability_plan, logger=logger, targets=targets,
                 min_prediction_probability=min_prediction_probability,
                 conditional_min_prediction_probability=conditional_min_prediction_probability,
             )
@@ -174,7 +178,7 @@ def build_base_figures_v2_debug(
                 rows = rows.loc[rows["tag"].isin(relevant_tags)]
                 shares = shares.loc[shares["tag"].isin(relevant_tags)]
         else:
-            rows = _apply_formula_arcs_debug(rows, sub_df, arcs_df, logger=logger)
+            rows = _apply_formula_arcs_debug(rows, sub_df, arcs_df, logger=logger, targets=targets)
         rows = rows.merge(filings.drop_duplicates(), on="adsh")
     rows["is_computed"] = rows["is_computed"].astype("int8")
     selected = _best_filings(rows, prefer_reported=use_arcs)
@@ -197,7 +201,7 @@ def build_base_figures_v2_debug(
 # Temporary debug copies for model-based arcs.
 def _execute_debug(
     plan, values, versions, sic, *, batch_index,
-    min_prediction_probability, prediction_floor, row_keys,
+    min_prediction_probability, prediction_floor, row_keys, targets=None,
 ):
     computed = np.zeros(values.shape, dtype=np.int8)
     deferred = []
@@ -207,6 +211,7 @@ def _execute_debug(
         conditional = stage_number > len(plan.stages)
         pending = []
         for step, rule in enumerate(stage, start=1):
+            trace = targets is None or plan.tags[rule.target] in targets
             prefix = (
                 f"[arc debug] target={plan.tags[rule.target]} stage={stage_number} "
                 f"step={step} batch={batch_index + 1}"
@@ -216,7 +221,8 @@ def _execute_debug(
             rows = np.flatnonzero(in_range & target_missing)
             if not rows.size:
                 reason = "target already present" if in_range.any() else "no matching version"
-                print(f"{prefix} model not called: {reason}")
+                if trace:
+                    print(f"{prefix} model not called: {reason}")
                 continue
             inputs = values[np.ix_(rows, rule.sources)]
             missing = np.isnan(inputs)
@@ -224,15 +230,15 @@ def _execute_debug(
                 estimates = np.where(missing, 0.0, inputs) @ rule.weights
             has_source = (~missing).any(axis=1)
             finite = np.isfinite(estimates)
-            if not has_source.all():
+            if trace and not has_source.all():
                 print(f"{prefix} model not called: no source values ({(~has_source).sum()} intervals)")
             nonfinite = has_source & ~finite
-            if nonfinite.any():
+            if trace and nonfinite.any():
                 print(f"{prefix} model not called: non-finite estimate ({nonfinite.sum()} intervals)")
             valid = has_source & finite
             if rule.mandatory_positions:
                 blocked = missing[:, rule.mandatory_positions].any(axis=1)
-                if blocked.any():
+                if trace and blocked.any():
                     print(f"{prefix} missing mandatory sources ({blocked.sum()} intervals)")
                 valid &= ~blocked
             rows, estimates = rows[valid], estimates[valid]
@@ -251,12 +257,13 @@ def _execute_debug(
                     inputs.append(sic[rows])
                 features = np.column_stack(inputs)
                 scores = rule.model.predict(features, num_threads=1)
-                for row, score in zip(rows, scores):
-                    adsh, start, end = row_keys[row]
-                    print(
-                        f"{prefix} adsh={adsh} start={start} end={end} "
-                        f"probability={float(score)!r}"
-                    )
+                if trace:
+                    for row, score in zip(rows, scores):
+                        adsh, start, end = row_keys[row]
+                        print(
+                            f"{prefix} adsh={adsh} start={start} end={end} "
+                            f"probability={float(score)!r}"
+                        )
                 if conditional:
                     accepted = scores > prediction_floor
                 else:
@@ -265,7 +272,7 @@ def _execute_debug(
                     if low.any():
                         deferred.append((rule.target, rows[low], estimates[low]))
                 rows, estimates = rows[accepted], estimates[accepted]
-            else:
+            elif trace:
                 kind = "mandatory tags" if rule.mandatory_positions is not None else "dummy rule"
                 print(f"{prefix} model not called: {kind} ({rows.size} intervals)")
             if rows.size:
@@ -288,7 +295,7 @@ def _execute_debug(
 
 def _apply_applicability_plan_debug(
     rows, sub, plan, *, logger=logging.getLogger(__name__), min_prediction_probability: float = 0.5,
-    conditional_min_prediction_probability: float | None = None,
+    conditional_min_prediction_probability: float | None = None, targets=None,
 ):
     """Run independent (filing, start, end) snapshots in bounded batches."""
     prediction_floor = _prediction_floor(min_prediction_probability, conditional_min_prediction_probability)
@@ -321,7 +328,7 @@ def _apply_applicability_plan_debug(
             plan, values, versions, sic,
             batch_index=batch_index,
             min_prediction_probability=min_prediction_probability, prediction_floor=prediction_floor,
-            row_keys=wide.index,
+            row_keys=wide.index, targets=targets,
         )
         i, j = np.nonzero(computed)
         if i.size:
@@ -339,17 +346,18 @@ def _apply_applicability_plan_debug(
 
 
 # Temporary debug copies for legacy true_paths arcs.
-def _apply_sequence_debug(values, present, compiled, *, tags, stage, batch):
+def _apply_sequence_debug(values, present, compiled, *, tags, stage, batch, targets=None):
     # Later rules can unlock earlier ones. Each successful pass fills at least one cell.
     pass_number = 0
     while True:
         pass_number += 1
         changed = False
         for step, (target, sources, weights, paths) in enumerate(compiled, start=1):
-            print(
-                f"[arc debug] target={tags[target]} stage={stage} step={step} "
-                f"batch={batch} pass={pass_number} model not called: legacy true_paths rule"
-            )
+            if targets is None or tags[target] in targets:
+                print(
+                    f"[arc debug] target={tags[target]} stage={stage} step={step} "
+                    f"batch={batch} pass={pass_number} model not called: legacy true_paths rule"
+                )
             if present[:, target].all():
                 continue
             applicable = np.zeros(len(values), dtype=bool)
@@ -372,7 +380,7 @@ def _apply_sequence_debug(values, present, compiled, *, tags, stage, batch):
             break
 
 
-def _compute_batch_debug(batch: pd.DataFrame, tags, compiled, batch_number) -> pd.DataFrame:
+def _compute_batch_debug(batch: pd.DataFrame, tags, compiled, batch_number, targets=None) -> pd.DataFrame:
     # Each row represents one filing and one exact interval, including instants.
     wide = batch.set_index(_KEY[1:], append=True)["value"].unstack("tag")
     values = wide.reindex(columns=tags).to_numpy(dtype=np.float64, copy=True, na_value=np.nan)
@@ -381,7 +389,7 @@ def _compute_batch_debug(batch: pd.DataFrame, tags, compiled, batch_number) -> p
 
     # Finish each sequence before exposing its results to lower sequences.
     for stage, rules in enumerate(compiled, start=1):
-        _apply_sequence_debug(values, present, rules, tags=tags, stage=stage, batch=batch_number)
+        _apply_sequence_debug(values, present, rules, tags=tags, stage=stage, batch=batch_number, targets=targets)
 
     rows, columns = np.nonzero(originally_missing & present)
     updates = wide.index.take(rows).to_frame(index=False)
@@ -397,6 +405,7 @@ def _apply_formula_arcs_debug(
     arcs_df: pd.DataFrame,
     *,
     batch_size: int = 5_000,
+    targets=None,
     logger: logging.Logger = logging.getLogger(__name__),
 ) -> pd.DataFrame:
     """Return selected tags, filling missing values within each (adsh, start, end)."""
@@ -431,7 +440,7 @@ def _apply_formula_arcs_debug(
         tags, compiled = _compile_rules(active)
         for offset in range(0, len(ids), batch_size):
             batch = facts.loc[ids[offset : offset + batch_size]]
-            computed = _compute_batch_debug(batch, tags, compiled, completed + 1)
+            computed = _compute_batch_debug(batch, tags, compiled, completed + 1, targets=targets)
             if not computed.empty:
                 updates.append(computed)
             completed += 1
