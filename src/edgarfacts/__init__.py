@@ -27,6 +27,7 @@ from .transforms.compute.applicability_plan import load_applicability_json
 from .transforms.applicability import (
     learn_formula_applicability,
     learn_formula_applicability_v2,
+    learn_formula_applicability_v2_debug,
     save_applicability_json,
 )
 from .transforms.figures import build_base_figures, build_base_figures_v2
@@ -41,6 +42,7 @@ __all__ = [
     "load_applicability_json",
     "learn_formula_applicability",
     "learn_formula_applicability_v2",
+    "learn_formula_applicability_v2_debug",
     "save_applicability_json",
     "build_statement_formulas",
     "get_logger",

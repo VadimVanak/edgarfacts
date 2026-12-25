@@ -26,7 +26,7 @@ class _Rule:
     sources: list[int]
     weights: np.ndarray
     model: Booster | None
-    mandatory_positions: tuple[int, ...] = ()
+    mandatory_positions: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -86,7 +86,7 @@ def load_applicability_json(filename: str | Path) -> ApplicabilityPlan:
         weights = np.array([-weight / divisor for weight in terms.values()])
         model = None
         mandatory = entry.get("mandatory_sources")
-        required = ()
+        required = None
         if mandatory is not None:
             if not set(mandatory).issubset(terms):
                 raise ValueError(f"Invalid mandatory sources for {target!r}.")

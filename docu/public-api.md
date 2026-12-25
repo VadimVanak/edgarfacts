@@ -19,6 +19,7 @@ Specifically, these names are exported by `src/edgarfacts/__init__.py`:
 * `build_statement_formulas`
 * `learn_formula_applicability`
 * `learn_formula_applicability_v2`
+* `learn_formula_applicability_v2_debug`
 * `save_applicability_json`
 * `load_applicability_json`
 
@@ -39,6 +40,7 @@ from edgarfacts import (
     build_statement_formulas,
     learn_formula_applicability,
     learn_formula_applicability_v2,
+    learn_formula_applicability_v2_debug,
     save_applicability_json,
     load_applicability_json,
 )
@@ -565,6 +567,12 @@ applicability, filled_figures, computed_mask = learn_formula_applicability_v2(
 keyword-only. Use a nonempty list of target names for `relevant_tags`.
 The learner checks only arcs and version ranges that can supply those tags
 directly or through later stages. It logs progress every 100 arcs.
+
+### `learn_formula_applicability_v2_debug(...)`
+
+Use this entry point to suppress progress logging for a single call. It accepts
+the same arguments as `learn_formula_applicability_v2`, including `special_formulas`,
+and returns the same diagnostics, filled figures and computed mask.
 
 ### Mandatory-tag checks
 

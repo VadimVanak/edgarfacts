@@ -508,3 +508,43 @@ class TestMandatoryTags(TestCase):
         rows = facts.rename(columns={"reported_figure": "value"}).assign(start=1, end=3, is_computed=0)
         result = apply_applicability_plan(rows, sub, plan)
         self.assertEqual(result.loc[(result.adsh == 100) & (result.tag == "Total"), "value"].item(), 10.)
+
+
+class TestDebugLearner(TestCase):
+    def test_quiet_staged_learning_and_replay(self):
+        from unittest.mock import patch
+        from edgarfacts import learn_formula_applicability_v2, learn_formula_applicability_v2_debug
+        from edgarfacts.transforms.figures_debug import _apply_applicability_plan_debug
+
+        facts = pd.DataFrame([
+            (1, "A", 1, 3, 5.), (1, "B", 2, 3, 8.),
+            (1, "C", 1, 3, 2.), (1, "C", 2, 3, 1.),
+        ], columns=["adsh", "tag", "start", "end", "value"])
+        sub = pd.DataFrame(dict(adsh=[1], version=2023, sic=1000))
+        options = dict(
+            formula_ranges={"Total": 1, "Mid": 2, "C": 2, "A": 3, "B": 3},
+            df=facts, sub=sub, relevant_tags=["Total"],
+            formulas_df=pd.DataFrame(dict(version_from=2023, version_to=2023,
+                                          formula=["Mid-A-B", "Total-Mid-C"])),
+            special_formulas={"Mid-A-B": "B", "Total-Mid-C": ""},
+        )
+        with patch("edgarfacts.transforms.applicability.logger") as logger:
+            debug = learn_formula_applicability_v2_debug(**options)
+            with self.assertRaises(ValueError):
+                learn_formula_applicability_v2_debug(**options, min_true=0)
+            logger.info.assert_not_called()
+            normal = learn_formula_applicability_v2(**options)
+            logger.info.assert_called()
+        for actual, expected in zip(debug, normal):
+            pd.testing.assert_frame_equal(actual, expected)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "rules.json"
+            save_applicability_json(debug[0], ["Total"], path)
+            plan = load_applicability_json(path)
+        with patch("builtins.print"):
+            logger.reset_mock()
+            replay = _apply_applicability_plan_debug(facts.assign(is_computed=0), sub, plan, logger=logger)
+            logger.info.assert_not_called()
+        totals = replay.loc[replay.tag == "Total"]
+        self.assertEqual(totals.start.tolist(), [1])
+        self.assertEqual(totals.value.tolist(), [7.])
