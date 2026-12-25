@@ -8,7 +8,6 @@ import shutil
 import tempfile
 from collections import Counter, defaultdict
 from contextvars import ContextVar
-from functools import wraps
 from numbers import Integral
 from pathlib import Path
 
@@ -100,15 +99,57 @@ def learn_formula_applicability_v2(
     return diagnostics, figures, computed
 
 
-@wraps(learn_formula_applicability_v2, assigned=("__annotations__",))
-def learn_formula_applicability_v2_debug(*args, **kwargs):
-    """Run the V2 learner without progress messages, retaining all diagnostics."""
+def learn_formula_applicability_v2_debug(
+    formula_ranges: dict[str, int],
+    df: pd.DataFrame,
+    sub: pd.DataFrame,
+    relevant_tags: list[str],
+    *,
+    formulas_df: pd.DataFrame,
+    min_true: int = 10,
+    min_test_accuracy: float = 0.90,
+    min_precision: float = 0.95,
+    min_prediction_probability: float = 0.5,
+    conditional_min_test_accuracy: float | None = None,
+    conditional_min_precision: float | None = None,
+    false_positive_weight: float = 5.0,
+    test_size: float = 0.25,
+    rtol: float = 1e-5,
+    atol: float = 1e-4,
+    n_estimators: int = 100,
+    learning_rate: float = 0.1,
+    max_depth: int = 3,
+    min_child_samples: int = 20,
+    random_state: int = 0,
+    n_jobs: int = 1,
+    scratch_dir: str | Path | None = None,
+    special_formulas: dict[str, str] | None = None,
+    report_tags: list[str] | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Run V2 quietly and optionally restrict diagnostic rows by target tag.
+
+    All stages run before filtering, so intermediate fills remain available.
+    """
     # Keep concurrent learners and the caller's logger configuration unaffected.
     token = _progress_enabled.set(False)
     try:
-        return learn_formula_applicability_v2(*args, **kwargs)
+        diagnostics, figures, computed = learn_formula_applicability_v2(
+            formula_ranges, df, sub, relevant_tags, formulas_df=formulas_df,
+            min_true=min_true, min_test_accuracy=min_test_accuracy, min_precision=min_precision,
+            min_prediction_probability=min_prediction_probability,
+            conditional_min_test_accuracy=conditional_min_test_accuracy,
+            conditional_min_precision=conditional_min_precision,
+            false_positive_weight=false_positive_weight, test_size=test_size, rtol=rtol, atol=atol,
+            n_estimators=n_estimators, learning_rate=learning_rate, max_depth=max_depth,
+            min_child_samples=min_child_samples, random_state=random_state, n_jobs=n_jobs,
+            scratch_dir=scratch_dir, special_formulas=special_formulas,
+        )
     finally:
         _progress_enabled.reset(token)
+
+    if report_tags is not None:
+        diagnostics = diagnostics.loc[diagnostics["selected_tag"].isin(report_tags)]
+    return diagnostics, figures, computed
 
 
 def _matrix(shape, dtype, scratch_dir):
