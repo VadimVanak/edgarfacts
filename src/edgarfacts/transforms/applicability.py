@@ -44,9 +44,11 @@ def learn_formula_applicability_v2(
     random_state: int = 0,
     n_jobs: int = 1,
     scratch_dir: str | Path | None = None,
+    special_formulas: dict[str, str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Run the filing learner with one synthetic accession per complete interval.
 
+    special_formulas maps exact formulas to comma-separated optional tags.
     Each interval participates independently in the train/test split. Restore
     the original (adsh, start, end) labels on both returned tables.
     """
@@ -75,6 +77,7 @@ def learn_formula_applicability_v2(
     logger.info("Prepared %d intervals as synthetic accessions", len(intervals))
     diagnostics, figures, computed = learn_formula_applicability(
         formula_ranges, facts, submissions, relevant_tags,
+        special_formulas=special_formulas,
         formulas_df=formulas_df, min_true=min_true, min_test_accuracy=min_test_accuracy,
         min_precision=min_precision, false_positive_weight=false_positive_weight,
         min_prediction_probability=min_prediction_probability,
@@ -195,9 +198,11 @@ def learn_formula_applicability(
     random_state: int = 0,
     n_jobs: int = 1,
     scratch_dir: str | Path | None = None,
+    special_formulas: dict[str, str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Return applicability diagnostics, filled figures, and a computed mask.
 
+    Special formulas require all non-optional sources and bypass model fitting.
     Pass the tag-depth mapping as formula_ranges and the versioned formula
     DataFrame as formulas_df. Both are returned by build_statement_formulas().
     Conditional thresholds default to their standard counterparts. Rules that
@@ -243,6 +248,15 @@ def learn_formula_applicability(
     has_selected_tag = "selected_tag" in formulas_df
     rule_columns = range_columns + (["selected_tag"] if has_selected_tag else [])
 
+    optional_by_formula = {}
+    for formula, tags in (special_formulas or {}).items():
+        if not isinstance(tags, str) or any(c.isspace() for c in tags):
+            raise ValueError("Optional tags must be comma-separated without whitespace.")
+        optional = set(tags.split(",")) if tags else set()
+        if "" in optional:
+            raise ValueError("Empty optional tag name.")
+        optional_by_formula[formula] = optional
+
     candidates_by_stage = defaultdict(list)
 
     for row in formulas_df[rule_columns].drop_duplicates().itertuples(
@@ -269,11 +283,16 @@ def learn_formula_applicability(
         if unknown_depths:
             raise ValueError(f"Missing depth for {formula!r}: {sorted(unknown_depths)}")
 
+        optional = optional_by_formula.get(formula, set())
+        if optional - coefficients.keys():
+            raise ValueError(f"Unknown optional tags for {formula!r}: {sorted(optional - coefficients.keys())}")
         targets = [row[3]] if has_selected_tag else list(coefficients)
         for target in targets:
             if target not in coefficients:
                 raise ValueError(f"Target {target!r} is absent from {formula!r}.")
 
+            if target in optional:
+                continue
             sources = [tag for tag in coefficients if tag != target]
             if not sources:
                 continue
@@ -365,16 +384,22 @@ def learn_formula_applicability(
         )
         computed = _matrix(values.shape, np.bool_, scratch_dir)
 
-    if len(filings) < 2:
+    needs_training = not optional_by_formula or any(
+        formula not in optional_by_formula
+        for rules in rules_by_stage.values()
+        for _, _, formula, *_ in rules
+    )
+    if needs_training and len(filings) < 2:
         raise ValueError("At least two filings are required for a train/test split.")
 
-    train_rows, _ = train_test_split(
-        np.arange(len(filings)),
-        test_size=min(int(np.ceil(test_size * len(filings))), len(filings) - 1),
-        random_state=random_state,
-    )
     is_train = np.zeros(len(filings), dtype=bool)
-    is_train[train_rows] = True
+    if needs_training:
+        train_rows, _ = train_test_split(
+            np.arange(len(filings)),
+            test_size=min(int(np.ceil(test_size * len(filings))), len(filings) - 1),
+            random_state=random_state,
+        )
+        is_train[train_rows] = True
     versions = filings["version"].to_numpy()
     sic_values = filings["sic"].to_numpy(dtype=np.float64, na_value=np.nan)
 
@@ -412,6 +437,8 @@ def learn_formula_applicability(
         "false_positive_rate", "false_negative_rate", "accepted",
         "conditionally_accepted", "status", "n_filled", "min_prediction_probability",
     ]
+    if optional_by_formula:
+        diagnostic_columns.append("mandatory_sources")
     diagnostics = []
     total_checks = sum(map(len, rules_by_stage.values()))
 
@@ -432,6 +459,8 @@ def learn_formula_applicability(
         for start, end, formula, target, sources, weights in track_progress(rules):
             target_column = tag_index[target]
             source_columns = [tag_index[tag] for tag in sources]
+            optional = optional_by_formula.get(formula)
+            mandatory = None if optional is None else tuple(tag for tag in sources if tag not in optional)
             if sparse:
                 rows = np.unique(np.concatenate([values.data[c].index.values for c in source_columns]))
                 in_range = rows[(versions[rows] >= start) & (versions[rows] <= end)]
@@ -442,6 +471,10 @@ def learn_formula_applicability(
             source_missing = np.isnan(source_values)
             candidate = np.where(source_missing, 0.0, source_values) @ weights
             usable = (~source_missing).any(axis=1) & np.isfinite(candidate)
+
+            if mandatory is not None:
+                required = [i for i, tag in enumerate(sources) if tag in mandatory]
+                usable &= ~source_missing[:, required].any(axis=1)
 
             # Only original target figures supply ground-truth labels.
             present = ~np.isnan(values[in_range, target_column])
@@ -481,6 +514,12 @@ def learn_formula_applicability(
                 "min_prediction_probability": min_prediction_probability,
             }
             diagnostics.append(diagnostic)
+
+            if mandatory is not None:
+                diagnostic.update(accepted=True, status="mandatory_tags", mandatory_sources=mandatory)
+                fillable = usable & ~present
+                pending.append((target_column, in_range[fillable], candidate[fillable], diagnostic))
+                continue
 
             if n_true < min_true:
                 diagnostic["status"] = "insufficient_training_positives"
@@ -604,6 +643,11 @@ def save_applicability_json(
         "conditionally_accepted", pd.Series(False, index=applicability.index)
     ).fillna(False).astype(bool) & ~accepted
     selected = applicability.loc[accepted | conditional, columns].copy()
+    if "mandatory_sources" in applicability:
+        mandatory = applicability.loc[accepted | conditional, "mandatory_sources"]
+        selected["mandatory_sources"] = mandatory.where(mandatory.notna(), None)
+    else:
+        selected["mandatory_sources"] = None
     selected["conditional"] = conditional.loc[accepted | conditional]
 
     term_pattern = re.compile(r"([+-])(?:(\d+)\*)?([^+\-*\s]+)")
@@ -619,7 +663,7 @@ def save_applicability_json(
     for row_order, row in enumerate(selected.itertuples(index=False, name=None)):
         (
             pass_name, direction, depth, version_from, version_to,
-            formula, target, model, feature_tags, is_conditional,
+            formula, target, model, feature_tags, mandatory, is_conditional,
         ) = row
 
         stage_key = (
@@ -650,7 +694,9 @@ def save_applicability_json(
         uses_arc_value = False
         uses_arc_near_zero = False
         uses_sic = False
-        if is_dummy:
+        if mandatory is not None:
+            feature_tags = ()
+        elif is_dummy:
             if model.classes_.tolist() != [True]:
                 raise ValueError("Expected the pipeline's constant-True dummy model.")
             feature_tags = ()
@@ -687,6 +733,7 @@ def save_applicability_json(
             "selected_tag": target,
             "model": model,
             "is_dummy": is_dummy,
+            "mandatory_sources": mandatory,
             "feature_tags": feature_tags,
             "uses_arc_value": uses_arc_value,
             "uses_arc_near_zero": uses_arc_near_zero,
@@ -718,7 +765,7 @@ def save_applicability_json(
             continue
 
         model_text = None
-        if not rule["is_dummy"]:
+        if not rule["is_dummy"] and rule["mandatory_sources"] is None:
             layout = (
                 rule["feature_tags"], rule["uses_arc_value"],
                 rule["uses_arc_near_zero"], rule["uses_sic"],
@@ -743,6 +790,8 @@ def save_applicability_json(
                 "selected_tag": rule["selected_tag"],
                 "model_text": model_text,
                 "is_dummy": rule["is_dummy"],
+                **({"mandatory_sources": rule["mandatory_sources"]}
+                   if rule["mandatory_sources"] is not None else {}),
             })
 
     feature_tags, uses_arc_value, uses_arc_near_zero, uses_sic = shared_layout or (

@@ -26,6 +26,7 @@ class _Rule:
     sources: list[int]
     weights: np.ndarray
     model: Booster | None
+    mandatory_positions: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -84,7 +85,13 @@ def load_applicability_json(filename: str | Path) -> ApplicabilityPlan:
         sources = [positions.setdefault(tag, len(positions)) for tag in terms]
         weights = np.array([-weight / divisor for weight in terms.values()])
         model = None
-        if not entry["is_dummy"]:
+        mandatory = entry.get("mandatory_sources")
+        required = ()
+        if mandatory is not None:
+            if not set(mandatory).issubset(terms):
+                raise ValueError(f"Invalid mandatory sources for {target!r}.")
+            required = tuple(i for i, tag in enumerate(terms) if tag in mandatory)
+        elif not entry["is_dummy"]:
             from lightgbm import Booster
 
             text = entry["model_text"]
@@ -96,7 +103,7 @@ def load_applicability_json(filename: str | Path) -> ApplicabilityPlan:
                     raise ValueError(f"Feature count mismatch for {target!r}.")
                 models[text] = model
             model = models[text]
-        return _Rule(start, end, target_index, sources, weights, model)
+        return _Rule(start, end, target_index, sources, weights, model, required)
 
     def priority(entry):
         return entry["stage"], entry["order"]
@@ -140,6 +147,8 @@ def _execute(
             with np.errstate(over="ignore", invalid="ignore"):
                 estimates = np.where(missing, 0.0, inputs) @ rule.weights
             valid = (~missing).any(axis=1) & np.isfinite(estimates)
+            if rule.mandatory_positions:
+                valid &= ~missing[:, rule.mandatory_positions].any(axis=1)
             rows, estimates = rows[valid], estimates[valid]
             if not rows.size:
                 continue

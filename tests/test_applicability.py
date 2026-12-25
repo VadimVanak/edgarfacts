@@ -433,3 +433,78 @@ class TestArcPruning(TestCase):
             dict(Total=1, A=2, B=2), facts, sub, ["Total"], formulas_df=formulas
         )
         self.assertEqual(diagnostics.selected_tag.tolist(), ["Total"])
+
+
+class TestMandatoryTags(TestCase):
+    def test_staged_round_trip(self):
+        from unittest.mock import patch
+        from edgarfacts import learn_formula_applicability_v2
+        from edgarfacts.transforms.compute.applicability_plan import apply_applicability_plan
+
+        facts = pd.DataFrame([
+            (1, "A", 1, 3, 5.), (1, "C", 1, 3, 2.),
+            (1, "B", 2, 3, 8.), (1, "C", 2, 3, 1.),
+            (2, "A", 1, 3, 0.), (2, "B", 1, 3, 4.), (2, "C", 1, 3, 3.),
+            (3, "A", 1, 3, 1.), (3, "C", 1, 3, 2.),
+        ], columns=["adsh", "tag", "start", "end", "value"])
+        sub = pd.DataFrame(dict(adsh=[1, 2, 3], version=[2023, 2023, 2024], sic=1000))
+        formulas = pd.DataFrame(dict(version_from=2023, version_to=2023,
+                                     formula=["Mid-A-B", "Total-Mid-C"]))
+        targets = ["Total", "B"]
+        with patch("lightgbm.LGBMClassifier.fit", side_effect=AssertionError):
+            checks, filled, mask = learn_formula_applicability_v2(
+                {"Total": 1, "Mid": 2, "C": 2, "A": 3, "B": 3},
+                facts, sub, targets, formulas_df=formulas,
+                special_formulas={"Mid-A-B": "B", "Total-Mid-C": ""},
+            )
+        self.assertNotIn("B", checks.selected_tag.values)
+        self.assertTrue(checks.model.isna().all())
+        self.assertTrue(checks.status.eq("mandatory_tags").all())
+        self.assertEqual(filled.at[(1, 1, 3), "Total"], 7)
+        self.assertEqual(filled.at[(2, 1, 3), "Total"], 7)
+        self.assertEqual(mask["Total"].sum(), 2)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "rules.json"
+            save_applicability_json(checks, targets, path)
+            plan = load_applicability_json(path)
+        result = apply_applicability_plan(facts.assign(is_computed=0), sub, plan,
+                                          min_prediction_probability=1.0)
+        totals = result.loc[result.tag == "Total"].set_index(["adsh", "start", "end"])
+        self.assertEqual(totals.value.to_dict(), {(1, 1, 3): 7, (2, 1, 3): 7})
+        self.assertTrue(totals.is_computed.eq(1).all())
+
+    def test_exact_order_and_validation(self):
+        learner = TestIntervalApplicability().learn
+        rows = [(1, "A", 1, 3, 5.), (2, "B", 1, 3, 6.)]
+        checks, _, mask = learner(rows, special_formulas={"Total-B-A": "B"})
+        self.assertFalse(checks.accepted.any())
+        self.assertFalse(mask["Total"].any())
+        for tags in ("A, B", "B,", "Unknown", "A\tB"):
+            with self.subTest(tags=tags), self.assertRaises(ValueError):
+                learner(rows, special_formulas={"Total-A-B": tags})
+
+    def test_mixed_model_and_mandatory_rules(self):
+        from edgarfacts.transforms.compute.applicability_plan import apply_applicability_plan
+
+        sub = pd.DataFrame(dict(adsh=range(101), version=2023, sic=[1000, 2000] * 50 + [1000]))
+        facts = pd.DataFrame(
+            [(i, "Source", 5.) for i in range(101)]
+            + [(i, "Total", 10. + i % 2) for i in range(100)],
+            columns=["adsh", "tag", "reported_figure"],
+        )
+        formulas = pd.DataFrame([
+            (2023, 2023, "Mid-Source", "Mid"),
+            (2023, 2023, "Total-2*Mid", "Total"),
+        ], columns=["version_from", "version_to", "formula", "selected_tag"])
+        checks, filled, _ = learn_formula_applicability(
+            {"Source": 3, "Mid": 2, "Total": 1}, facts, sub, ["Total"],
+            formulas_df=formulas, special_formulas={"Mid-Source": ""}, min_child_samples=2,
+        )
+        self.assertEqual(filled.at[100, "Total"], 10.)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "mixed.json"
+            self.assertEqual(save_applicability_json(checks, ["Total"], path), 2)
+            plan = load_applicability_json(path)
+        rows = facts.rename(columns={"reported_figure": "value"}).assign(start=1, end=3, is_computed=0)
+        result = apply_applicability_plan(rows, sub, plan)
+        self.assertEqual(result.loc[(result.adsh == 100) & (result.tag == "Total"), "value"].item(), 10.)

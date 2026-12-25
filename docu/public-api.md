@@ -545,12 +545,13 @@ V2 assigns a synthetic accession to each complete interval and calls the
 filing learner. Different intervals from one filing can land in different
 splits. Both learners require `sub` columns `adsh`, `version` and `sic`.
 Resolve conflicting version or SIC values per accession before training.
-Provide at least two eligible units and one value per formula tag per unit.
+Provide one value per formula tag per unit. Model training requires at least
+two eligible units. A plan with only mandatory-tag checks needs no split.
 
 ```python
 applicability, filled_figures, computed_mask = learn_formula_applicability_v2(
     formula_ranges, df, sub, relevant_tags,
-    formulas_df=formulas_df,
+    formulas_df=formulas_df, special_formulas=None,
     min_true=10, min_test_accuracy=0.9, min_precision=0.95,
     min_prediction_probability=0.5,
     conditional_min_test_accuracy=None, conditional_min_precision=None,
@@ -564,6 +565,22 @@ applicability, filled_figures, computed_mask = learn_formula_applicability_v2(
 keyword-only. Use a nonempty list of target names for `relevant_tags`.
 The learner checks only arcs and version ranges that can supply those tags
 directly or through later stages. It logs progress every 100 arcs.
+
+### Mandatory-tag checks
+
+Both learners accept an optional `special_formulas` dictionary. For example,
+`special_formulas={"Total-A-B-C": "B,C", "Net-Gross+Tax": ""}` makes B and C
+optional in the first formula and every tag mandatory in the second.
+Keys match formula strings exactly, including term order. Separate optional
+tags with commas and no whitespace.
+
+Only mandatory tags can be targets of these formulas. To fill Total, A must
+be present. Missing B or C contributes zero, and a reported zero counts as
+present. As with other arcs, at least one source must have a value.
+The check bypasses fitting and probability thresholds. Diagnostics show
+`status="mandatory_tags"` and list the required inputs in `mandatory_sources`.
+JSON preserves these checks as standard rules. They respect version ranges
+and stage ordering, so later stages can use their results.
 
 ### Training and acceptance
 
