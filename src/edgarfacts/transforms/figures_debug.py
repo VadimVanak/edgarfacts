@@ -93,7 +93,6 @@ def build_base_figures_v2_debug(
     # 1) Copy missing facts to amendments before applying filing-specific corrections.
     facts = canonicalize_and_merge_amendments(facts, sub_df)
     gc.collect()
-    logger.info("Amendments processed")
 
     # 2) Remove contradictory duplicates
     facts = _remove_contradicting_values(facts)
@@ -117,7 +116,6 @@ def build_base_figures_v2_debug(
         if corrections.hasnans:
             facts = facts.loc[~matched | facts["value"].notna()]
         del corrections, positions, matched
-    logger.info("Corrections applied")
 
     if relevant_tags is not None and applicability_plan is None:
         facts = facts.loc[facts["tag"].isin(relevant_tags)]
@@ -130,7 +128,6 @@ def build_base_figures_v2_debug(
     filings["accepted"] = pd.to_datetime(filings["accepted"])
     facts = facts.merge(filings.drop_duplicates(), on="adsh", how="inner")
     windows = _quarter_windows(filings, facts)
-    logger.info("Quarter windows computed")
 
     # Cover-page share counts can be dated after the reporting period.
     # Keep them per filing, even when two filings share the same instant.
@@ -165,7 +162,6 @@ def build_base_figures_v2_debug(
     columns = keys + ["value", "is_computed"]
     use_arcs = applicability_plan is not None or arcs_df is not None
     if use_arcs:
-        logger.info("Starting arc computation")
         # Keep each filing's sources together until its formulas have run.
         rows = rows[columns].drop_duplicates(keys)
         if applicability_plan is not None:
@@ -189,7 +185,6 @@ def build_base_figures_v2_debug(
         # Formula results may have added tag categories.
         shares["tag"] = shares["tag"].astype(figures["tag"].dtype)
         figures = pd.concat([figures, shares], ignore_index=True)
-    logger.info("Figures computed")
 
     keep = filings["adsh"].isin(figures["adsh"])
     sub_enriched = sub_df.loc[keep].copy()
@@ -201,15 +196,13 @@ def build_base_figures_v2_debug(
 
 # Temporary debug copies for model-based arcs.
 def _execute_debug(
-    plan, values, versions, sic, *, logger, batch_index, batch_count,
+    plan, values, versions, sic, *, batch_index,
     min_prediction_probability, prediction_floor, row_keys,
 ):
     computed = np.zeros(values.shape, dtype=np.int8)
     deferred = []
     stages = plan.stages + ((plan.conditional_rules,) if plan.conditional_rules else ())
     stage_count = len(stages)
-    total = batch_count * stage_count
-    interval = (total + 9) // 10
     for stage_number, stage in enumerate(stages, start=1):
         conditional = stage_number > len(plan.stages)
         pending = []
@@ -237,6 +230,11 @@ def _execute_debug(
             if nonfinite.any():
                 print(f"{prefix} model not called: non-finite estimate ({nonfinite.sum()} intervals)")
             valid = has_source & finite
+            if rule.mandatory_positions:
+                blocked = missing[:, rule.mandatory_positions].any(axis=1)
+                if blocked.any():
+                    print(f"{prefix} missing mandatory sources ({blocked.sum()} intervals)")
+                valid &= ~blocked
             rows, estimates = rows[valid], estimates[valid]
             if not rows.size:
                 continue
@@ -268,7 +266,8 @@ def _execute_debug(
                         deferred.append((rule.target, rows[low], estimates[low]))
                 rows, estimates = rows[accepted], estimates[accepted]
             else:
-                print(f"{prefix} model not called: dummy rule ({rows.size} intervals)")
+                kind = "mandatory tags" if rule.mandatory_positions is not None else "dummy rule"
+                print(f"{prefix} model not called: {kind} ({rows.size} intervals)")
             if rows.size:
                 proposals = deferred if conditional else pending
                 proposals.append((rule.target, rows, estimates))
@@ -279,12 +278,6 @@ def _execute_debug(
             values[rows[available], target] = estimates[available]
             computed[rows[available], target] = 1
 
-        completed = batch_index * stage_count + stage_number
-        if completed % interval == 0 or completed == total:
-            logger.info(
-                f"Arc computation {100 * completed // total}% complete "
-                f"(batch {batch_index + 1}/{batch_count}, stage {stage_number}/{stage_count})"
-            )
     # No prediction reads a fallback, even through a missingness feature.
     for target, rows, estimates in deferred:
         available = np.isnan(values[rows, target])
@@ -326,7 +319,7 @@ def _apply_applicability_plan_debug(
         sic = aligned["sic"].to_numpy(dtype=float, na_value=np.nan) if plan.uses_sic else None
         computed = _execute_debug(
             plan, values, versions, sic,
-            logger=logger, batch_index=batch_index, batch_count=len(offsets),
+            batch_index=batch_index,
             min_prediction_probability=min_prediction_probability, prediction_floor=prediction_floor,
             row_keys=wide.index,
         )
@@ -432,9 +425,6 @@ def _apply_formula_arcs_debug(
         if active:
             groups.append((group["adsh"].to_numpy(), active))
 
-    total = sum((len(ids) + batch_size - 1) // batch_size for ids, _ in groups)
-    interval = max(1, (total + 9) // 10)
-    logger.info(f"Applying formula arcs in {total} batches")
     completed = 0
     updates = []
     for ids, active in groups:
@@ -445,7 +435,5 @@ def _apply_formula_arcs_debug(
             if not computed.empty:
                 updates.append(computed)
             completed += 1
-            if completed % interval == 0 or completed == total:
-                logger.info(f"Formula arcs: {completed}/{total} batches complete")
 
     return _append_updates(output, updates)

@@ -7,6 +7,8 @@ import re
 import shutil
 import tempfile
 from collections import Counter, defaultdict
+from contextvars import ContextVar
+from functools import wraps
 from numbers import Integral
 from pathlib import Path
 
@@ -17,7 +19,13 @@ from ..logging_utils import get_logger
 from .compute.applicability_plan import _validate_probability
 
 logger = get_logger()
+_progress_enabled = ContextVar("applicability_progress", default=True)
 _DENSE_LIMIT = 4 * 1024**3
+
+
+def _log_progress(message, *args):
+    if _progress_enabled.get():
+        logger.info(message, *args)
 
 
 def learn_formula_applicability_v2(
@@ -54,7 +62,7 @@ def learn_formula_applicability_v2(
     """
     _validate_probability(min_prediction_probability)
     keys = ["adsh", "start", "end"]
-    logger.info("Indexing reporting intervals for %d facts", len(df))
+    _log_progress("Indexing reporting intervals for %d facts", len(df))
     groups = df.groupby(keys, sort=False, observed=True, dropna=True)
     codes = groups.ngroup()
     intervals = groups.size().index
@@ -74,7 +82,7 @@ def learn_formula_applicability_v2(
         "original": intervals.get_level_values("adsh"),
     }).merge(metadata.rename(columns={"adsh": "original"}), on="original", how="inner")
     submissions = submissions.drop(columns="original")
-    logger.info("Prepared %d intervals as synthetic accessions", len(intervals))
+    _log_progress("Prepared %d intervals as synthetic accessions", len(intervals))
     diagnostics, figures, computed = learn_formula_applicability(
         formula_ranges, facts, submissions, relevant_tags,
         special_formulas=special_formulas,
@@ -90,6 +98,17 @@ def learn_formula_applicability_v2(
     labels = intervals.take(figures.index.to_numpy(dtype=np.intp))
     figures.index = computed.index = labels
     return diagnostics, figures, computed
+
+
+@wraps(learn_formula_applicability_v2, assigned=("__annotations__",))
+def learn_formula_applicability_v2_debug(*args, **kwargs):
+    """Run the V2 learner without progress messages, retaining all diagnostics."""
+    # Keep concurrent learners and the caller's logger configuration unaffected.
+    token = _progress_enabled.set(False)
+    try:
+        return learn_formula_applicability_v2(*args, **kwargs)
+    finally:
+        _progress_enabled.reset(token)
 
 
 def _matrix(shape, dtype, scratch_dir):
@@ -373,7 +392,7 @@ def learn_formula_applicability(
     required = len(index) * len(columns) * 9
     sparse = required > _DENSE_LIMIT and len(df) < len(index) * len(columns) // 4
     if sparse:
-        logger.info("Using sparse columns to avoid %.2f GB of dense storage", required / 1e9)
+        _log_progress("Using sparse columns to avoid %.2f GB of dense storage", required / 1e9)
         values, computed = _sparse_columns(df, index, columns, formula_tags)
     else:
         if scratch_dir is not None and shutil.disk_usage(scratch_dir).free < required:
@@ -451,7 +470,7 @@ def learn_formula_applicability(
             # Count completed checks even when a rule was rejected early.
             processed += 1
             if processed % 100 == 0:
-                logger.info("Processed %d of %d arcs", processed, total_checks)
+                _log_progress("Processed %d of %d arcs", processed, total_checks)
 
     for pass_name, depth, direction in stages:
         pending = []
