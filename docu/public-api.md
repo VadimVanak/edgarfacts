@@ -572,7 +572,12 @@ directly or through later stages. It logs progress every 100 arcs.
 
 Use this entry point to suppress progress logging for a single call. It accepts
 the same arguments as `learn_formula_applicability_v2`, including `special_formulas`,
-and returns the same diagnostics, filled figures and computed mask.
+and adds the keyword-only argument `report_tags=None`. For example,
+`report_tags=["Assets", "Liabilities"]` returns only diagnostic rows whose
+`selected_tag` matches either name. Omit the argument or use `None` for all
+arcs. An empty list returns no diagnostic rows. Filtering happens after all
+stages run, so filled figures and the computed mask stay unchanged.
+Use unfiltered diagnostics when exporting a plan that needs intermediate rules.
 
 ### Mandatory-tag checks
 
