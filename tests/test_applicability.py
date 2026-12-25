@@ -530,19 +530,6 @@ class TestDebugLearner(TestCase):
         )
         with patch("edgarfacts.transforms.applicability.logger") as logger:
             debug = learn_formula_applicability_v2_debug(**options)
-            self.assertIn("Mid", debug[0].selected_tag.values)
-            self.assertIn("Total", debug[0].selected_tag.values)
-            for tags in (None, ["Total"], ["Mid", "Total"], [], ["Unknown"]):
-                with self.subTest(report_tags=tags):
-                    report, figures, mask = learn_formula_applicability_v2_debug(
-                        **options, report_tags=tags
-                    )
-                    expected = debug[0]
-                    if tags is not None:
-                        expected = expected.loc[expected.selected_tag.isin(tags)]
-                    pd.testing.assert_frame_equal(report, expected)
-                    pd.testing.assert_frame_equal(figures, debug[1])
-                    pd.testing.assert_frame_equal(mask, debug[2])
             with self.assertRaises(ValueError):
                 learn_formula_applicability_v2_debug(**options, min_true=0)
             logger.info.assert_not_called()

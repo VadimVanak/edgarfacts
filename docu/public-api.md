@@ -318,6 +318,14 @@ the end, then the latest earlier period. It uses the latest acceptance to
 break ties or when neither match exists. This also applies when choosing
 between previous totals.
 
+### `build_base_figures_v2_debug(...)`
+
+This variant prints arc traces. Pass the keyword-only argument
+`report_tags=["Assets", "Liabilities"]` to print only arcs targeting those tags.
+Omit it or use `None` to trace all targets. An empty list suppresses arc traces.
+The filter applies to both learned plans and explicit rules. All intermediate
+computations and both returned dataframes remain unchanged.
+
 ### Optional formula arcs
 
 Leave both `applicability_plan` and `arcs_df` at `None` to skip arcs. Supply
@@ -572,12 +580,7 @@ directly or through later stages. It logs progress every 100 arcs.
 
 Use this entry point to suppress progress logging for a single call. It accepts
 the same arguments as `learn_formula_applicability_v2`, including `special_formulas`,
-and adds the keyword-only argument `report_tags=None`. For example,
-`report_tags=["Assets", "Liabilities"]` returns only diagnostic rows whose
-`selected_tag` matches either name. Omit the argument or use `None` for all
-arcs. An empty list returns no diagnostic rows. Filtering happens after all
-stages run, so filled figures and the computed mask stay unchanged.
-Use unfiltered diagnostics when exporting a plan that needs intermediate rules.
+and returns the same diagnostics, filled figures and computed mask.
 
 ### Mandatory-tag checks
 

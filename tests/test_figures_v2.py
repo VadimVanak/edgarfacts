@@ -385,6 +385,38 @@ class ApplicabilityPlanTests(unittest.TestCase):
         return dict(stage=stage, order=order, version_from=start, version_to=end,
                     formula=formula, selected_tag=target, is_dummy=True, model_text=None)
 
+    def test_debug_target_filter_only_changes_traces(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from edgarfacts import build_base_figures_v2_debug
+
+        sub = submissions((1, "A", Q1, Q1), (2, "A", Q2, Q2)).assign(version=2023)
+        facts = pd.DataFrame([(2, "A", Q2, Q2, 7.)], columns=FACT_COLUMNS)
+        corrections = pd.DataFrame(columns=FACT_COLUMNS[:-1] + ["true_value"])
+        rules = [self.rule(1, 1, "Mid-A", "Mid"), self.rule(2, 2, "Result-Mid", "Result")]
+        arcs = pd.DataFrame(rules).assign(true_paths=["[A]", "[Mid]"])
+
+        def run(**options):
+            output = StringIO()
+            with redirect_stdout(output):
+                result = build_base_figures_v2_debug(
+                    logging.getLogger(__name__), facts, sub, corrections, **options
+                )
+            return result, output.getvalue().splitlines()
+
+        for options in (dict(applicability_plan=self.load(rules)), dict(arcs_df=arcs)):
+            baseline, lines = run(**options)
+            self.assertTrue(any("target=Mid " in line for line in lines))
+            self.assertTrue(any("target=Result " in line for line in lines))
+            self.assertEqual(baseline[0].loc[baseline[0].tag == "Result", "value"].item(), 7.)
+            for tags in (None, ["Result"], ["Mid", "Result"], [], ["Unknown"]):
+                result, traces = run(report_tags=tags, **options)
+                self.assertEqual(traces, [
+                    line for line in lines if tags is None or any(f"target={tag} " in line for tag in tags)
+                ])
+                for actual, expected in zip(result, baseline):
+                    pd.testing.assert_frame_equal(actual, expected)
+
     def test_priority_snapshot_and_interval_isolation(self):
         plan = self.load([
             self.rule(8, 1, "Result-Mid-Missing", "Result"),
