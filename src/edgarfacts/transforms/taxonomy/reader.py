@@ -129,6 +129,9 @@ def read_taxonomy_arcs_many(
     """
     Download and parse taxonomy arcs for multiple years.
 
+    Balance sheets include Assets = LiabilitiesAndStockholdersEquity
+    under a separate virtual statement unless already defined.
+
     Parameters
     ----------
     years:
@@ -150,13 +153,29 @@ def read_taxonomy_arcs_many(
 
     if not use_process_pool or len(years) <= 1:
         frames = [read_taxonomy_arcs(y, statements=statements) for y in years]
-        return pd.concat(frames, ignore_index=True)
+    else:
+        with Pool(processes=workers) as pool:
+            frames = pool.map(_read_taxonomy_arcs_safe, [(y, statements) for y in years])
 
-    pool = Pool(processes=workers)
-    try:
-        results = pool.map(_read_taxonomy_arcs_safe, [(y, statements) for y in years])
-    finally:
-        pool.close()
-        pool.join()
+    arcs = pd.concat(frames, ignore_index=True)
+    balance_sheet = arcs["statement"].str.startswith("sfp-")
+    versions = arcs.loc[balance_sheet, "version"].drop_duplicates()
+    target = "LiabilitiesAndStockholdersEquity"
+    defined = arcs.loc[
+        (arcs["from"] == "Assets") & (arcs["to"] == target) & (arcs["weight"] == 1),
+        "version",
+    ]
+    missing = versions[~versions.isin(defined)]
+    if missing.empty:
+        return arcs
 
-    return pd.concat(results, ignore_index=True)
+    # Keep the identity separate from the sum of the individual asset components.
+    virtual = pd.DataFrame({
+        "version": missing,
+        "statement": "virtual",
+        "seq": 0,
+        "from": "Assets",
+        "to": target,
+        "weight": 1.0,
+    })
+    return pd.concat([arcs, virtual], ignore_index=True)
