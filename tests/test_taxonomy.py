@@ -133,11 +133,29 @@ class TaxonomyReaderUnitTests(unittest.TestCase):
             ),
         ]
 
-        result = read_taxonomy_arcs_many([2021, 2022], use_process_pool=False)
+        result = read_taxonomy_arcs_many([2021, 2022], statements=["soc"], use_process_pool=False)
 
         self.assertEqual(len(result), 2)
         self.assertSetEqual(set(result["version"].tolist()), {2021, 2022})
         self.assertEqual(mock_read.call_count, 2)
+
+
+    @patch("edgarfacts.transforms.taxonomy.reader.read_taxonomy_arcs")
+    def test_virtual_balance_sheet_identity(self, mock_read):
+        columns = ["version", "statement", "seq", "from", "to", "weight"]
+        target = "LiabilitiesAndStockholdersEquity"
+        mock_read.side_effect = [
+            pd.DataFrame([
+                [2021, "sfp-cls", 1, "Assets", "AssetsCurrent", 1.0],
+                [2021, "sfp-cls", 1, "Assets", "AssetsNoncurrent", 1.0],
+            ], columns=columns),
+            pd.DataFrame([[2022, "sfp-cls", 0, "Assets", target, 1.0]], columns=columns),
+        ]
+
+        result = read_taxonomy_arcs_many([2021, 2022], use_process_pool=False)
+
+        self.assertEqual(len(result), 4)
+        self.assertEqual(result.iloc[-1].tolist(), [2021, "virtual", 0, "Assets", target, 1.0])
 
 
 if __name__ == "__main__":
